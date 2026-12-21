@@ -37,12 +37,23 @@ sequenceDiagram
   refreshed every 15 minutes, and a token with an unknown key ID triggers
   one refetch, at most once a minute. Redirects are never followed, and
   keys marked `use: enc` are ignored.
+- **Token type:** only [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068)
+  access tokens: the header must have `typ` `at+jwt` and a `kid`, and
+  `crit`, `jwk`, `jku`, `x5u` and `x5c` headers are refused, so an ID token
+  or logout token from the same issuer never passes.
 - **Claims:** `iss` must equal the configured issuer, `aud` must contain the
-  route's `resource`, `exp` is required, and `nbf` and `iat` are checked,
-  all with the configured leeway. Only the configured asymmetric algorithms
-  are accepted (default `RS256`); HMAC and `none` cannot be configured.
-- **Scope:** the route's scope must be in `scp` (an array or a
-  space-separated string) or in `scope`.
+  route's `resource`, `exp` and `iat` are required, and `nbf` is checked
+  when present, all with the configured leeway. `exp - iat` may not exceed
+  `max_token_lifetime`. `sub` and `client_id` are required, and a route can
+  limit `client_id` with `allowed_clients`. Only the configured asymmetric
+  algorithms are accepted (default `RS256`); HMAC and `none` cannot be
+  configured.
+- **Scope:** the route's scope must be one of the space-separated values of
+  the `scope` claim. `scp` is not read.
+- **Forwarded headers:** when Traefik sends `X-Forwarded-Host`, it must be
+  the host of the route's `resource`, so a middleware attached to the wrong
+  router denies. `X-Forwarded-Proto`, when present, must be `https`. Both
+  denials are 403 without a challenge.
 - **Token source:** only the `Authorization` header, exactly once, with the
   `Bearer` scheme followed by one or more spaces. Query strings, form
   bodies and cookies are never read.
@@ -51,19 +62,19 @@ sequenceDiagram
   `Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", scope="read:metrics", error="invalid_token"`.
   A request without a token gets the challenge without an error code.
 - **Fail closed:** until the signing keys are loaded, every verification
-  answers 503. There is no fallback to another credential.
+  answers 503 with `Retry-After`. There is no fallback to another credential.
 - **Logging:** one JSON line per decision on stdout, with the route, the
   forwarded method, host, URI and client IP, and for verified tokens `sub`,
   `client_id` and `jti`. Tokens are never logged.
 
 ## Endpoints
 
-| Path                                               | Purpose                                                                                                      |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 404 for an unknown route, 503 before keys load |
-| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route       |
-| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                  |
-| `GET /readyz`                                      | 200 once signing keys are loaded                                                                             |
+| Path                                               | Purpose                                                                                                                                                            |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 403 for a forwarded host or scheme that does not fit, 404 for an unknown route, 503 before keys load |
+| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route. Sent with `Access-Control-Allow-Origin: *`                 |
+| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                                                                        |
+| `GET /readyz`                                      | 200 once signing keys are loaded                                                                                                                                   |
 
 ## Configuration
 
@@ -78,9 +89,11 @@ invalid value.
 | `jwks_url`                         | no       | JWKS URL instead of discovery                                                                                                                                       |
 | `algorithms`                       | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
 | `leeway`                           | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
+| `max_token_lifetime`               | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                  |
 | `routes.<name>.resource`           | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
 | `routes.<name>.scope`              | yes      | One scope the token must carry                                                                                                                                      |
 | `routes.<name>.resource_name`      | no       | Name in the metadata                                                                                                                                                |
+| `routes.<name>.allowed_clients`    | no       | `client_id` values allowed on the route; any client when absent                                                                                                     |
 | `routes.<name>.upstream_token_env` | no       | Environment variable with the upstream token (at least 32 characters). On success the gate returns it as `Authorization: Bearer <token>`                            |
 
 Route names are lowercase letters, digits and dashes. See

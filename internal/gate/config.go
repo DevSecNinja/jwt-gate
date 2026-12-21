@@ -25,6 +25,9 @@ type Config struct {
 	// Leeway is the allowed clock skew for exp, nbf and iat. Default 30s; an
 	// explicit "0s" means no tolerance.
 	Leeway *Duration `json:"leeway,omitempty"`
+	// MaxTokenLifetime caps exp - iat, so a long-lived token cannot widen the
+	// replay window. Default 1h.
+	MaxTokenLifetime *Duration `json:"max_token_lifetime,omitempty"`
 	// AllowHTTPIssuer permits a plain-HTTP issuer and JWKS URL. Tests only.
 	AllowHTTPIssuer bool `json:"allow_http_issuer,omitempty"`
 	// Routes maps a route name, used in /verify/<name>, to its rules.
@@ -40,11 +43,14 @@ type Route struct {
 	Scope string `json:"scope"`
 	// ResourceName is the human-readable name in the metadata.
 	ResourceName string `json:"resource_name,omitempty"`
+	// AllowedClients, when set, limits the route to these client_id values.
+	AllowedClients []string `json:"allowed_clients,omitempty"`
 	// UpstreamTokenEnv names an environment variable whose value replaces the
 	// client's bearer token on the way upstream.
 	UpstreamTokenEnv string `json:"upstream_token_env,omitempty"`
 
 	upstreamToken string
+	host          string
 }
 
 // Duration is a time.Duration that reads Go duration strings from JSON.
@@ -67,6 +73,9 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 const (
 	defaultLeeway        = 30 * time.Second
 	maxLeeway            = 5 * time.Minute
+	defaultMaxLifetime   = time.Hour
+	minMaxLifetime       = time.Minute
+	maxMaxLifetime       = 24 * time.Hour
 	minUpstreamTokenSize = 32
 )
 
@@ -138,6 +147,13 @@ func (c *Config) validate(getenv func(string) string) error {
 	if *c.Leeway < 0 || time.Duration(*c.Leeway) > maxLeeway {
 		errs = append(errs, fmt.Errorf("leeway must be between 0 and %s", maxLeeway))
 	}
+	if c.MaxTokenLifetime == nil {
+		d := Duration(defaultMaxLifetime)
+		c.MaxTokenLifetime = &d
+	}
+	if l := time.Duration(*c.MaxTokenLifetime); l < minMaxLifetime || l > maxMaxLifetime {
+		errs = append(errs, fmt.Errorf("max_token_lifetime must be between %s and %s", minMaxLifetime, maxMaxLifetime))
+	}
 	if len(c.Routes) == 0 {
 		errs = append(errs, errors.New("at least one route is required"))
 	}
@@ -156,6 +172,16 @@ func (c *Config) validate(getenv func(string) string) error {
 			errs = append(errs, fmt.Errorf("routes %q and %q share resource %s", other, name, r.Resource))
 		} else {
 			seen[r.Resource] = name
+			u, _ := url.Parse(r.Resource)
+			r.host = u.Hostname()
+		}
+		clients := map[string]bool{}
+		for _, c := range r.AllowedClients {
+			if c == "" || clients[c] {
+				errs = append(errs, fmt.Errorf("route %q: allowed_clients entries must be non-empty and unique", name))
+				break
+			}
+			clients[c] = true
 		}
 		if !scopePattern.MatchString(r.Scope) {
 			errs = append(errs, fmt.Errorf("route %q: scope must be one non-empty scope token", name))

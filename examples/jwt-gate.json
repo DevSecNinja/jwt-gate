@@ -2,6 +2,7 @@
   "issuer": "https://id.${DOMAINNAME}",
   "algorithms": ["RS256"],
   "leeway": "30s",
+  "max_token_lifetime": "10m",
   "routes": {
     "victoria-metrics": {
       "resource": "https://victoria-metrics.${DOMAINNAME}/mcp",

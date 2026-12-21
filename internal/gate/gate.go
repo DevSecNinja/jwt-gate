@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	maxTokenSize       = 8 << 10
 	discoveryPath      = "/.well-known/openid-configuration"
 	metadataPathPrefix = "/.well-known/oauth-protected-resource"
 	httpTimeout        = 10 * time.Second
@@ -203,12 +202,17 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, r, name, nil, http.StatusNotFound, "", "unknown route", nil)
 		return
 	}
+	if err := checkForwarded(r.Header, route); err != nil {
+		// A new token would not help, so no challenge.
+		g.deny(w, r, name, nil, http.StatusForbidden, "", err.Error(), nil)
+		return
+	}
 	kf := g.keys.Load()
 	if kf == nil {
 		g.deny(w, r, name, nil, http.StatusServiceUnavailable, "", "signing keys not loaded", nil)
 		return
 	}
-	raw, err := bearerToken(r)
+	raw, err := bearerToken(r.Header.Values("Authorization"))
 	if errors.Is(err, errNoToken) {
 		g.deny(w, r, name, route, http.StatusUnauthorized, "", err.Error(), nil)
 		return
@@ -217,21 +221,18 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, r, name, route, http.StatusUnauthorized, "invalid_request", err.Error(), nil)
 		return
 	}
-	claims := jwt.MapClaims{}
-	parser := jwt.NewParser(
-		jwt.WithValidMethods(g.cfg.Algorithms),
-		jwt.WithIssuer(g.cfg.Issuer),
-		jwt.WithAudience(route.Resource),
-		jwt.WithExpirationRequired(),
-		jwt.WithIssuedAt(),
-		jwt.WithLeeway(time.Duration(*g.cfg.Leeway)),
-	)
-	if _, err := parser.ParseWithClaims(raw, claims, (*kf).Keyfunc); err != nil {
+	claims, err := g.validate(raw, route, *kf)
+	if err != nil {
 		// Claims of a token that failed verification are not trusted or logged.
 		g.deny(w, r, name, route, http.StatusUnauthorized, "invalid_token", "invalid token: "+err.Error(), nil)
 		return
 	}
-	if !hasScope(claims, route.Scope) {
+	ok, err = hasScope(claims, route.Scope)
+	if err != nil {
+		g.deny(w, r, name, route, http.StatusUnauthorized, "invalid_token", "invalid token: "+err.Error(), claims)
+		return
+	}
+	if !ok {
 		g.deny(w, r, name, route, http.StatusForbidden, "insufficient_scope", "missing scope "+route.Scope, claims)
 		return
 	}
@@ -256,51 +257,45 @@ func (g *Gate) deny(w http.ResponseWriter, r *http.Request, name string, route *
 		}
 		w.Header().Set("WWW-Authenticate", challenge)
 	}
+	if status == http.StatusServiceUnavailable {
+		w.Header().Set("Retry-After", "5")
+	}
 	http.Error(w, http.StatusText(status), status)
 }
 
-var errNoToken = errors.New("no bearer token")
-
-// bearerToken returns the token from the only Authorization header. Tokens in
-// query strings, form bodies or cookies are never read.
-func bearerToken(r *http.Request) (string, error) {
-	values := r.Header.Values("Authorization")
-	if len(values) == 0 {
-		return "", errNoToken
-	}
-	if len(values) > 1 {
-		return "", errors.New("more than one Authorization header")
-	}
-	scheme, token, ok := strings.Cut(values[0], " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") {
-		return "", errors.New("authorization scheme is not Bearer")
-	}
-	// RFC 6750 section 2.1: one or more spaces separate the scheme and token.
-	token = strings.TrimLeft(token, " ")
-	if token == "" || len(token) > maxTokenSize || strings.ContainsAny(token, " \t") {
-		return "", errors.New("malformed bearer token")
-	}
-	return token, nil
-}
-
-// hasScope accepts the scope in scp (a string array, or a space-separated
-// string) or in scope (a space-separated string).
-func hasScope(claims jwt.MapClaims, want string) bool {
-	for _, key := range []string{"scp", "scope"} {
-		switch v := claims[key].(type) {
-		case string:
-			if slices.Contains(strings.Fields(v), want) {
-				return true
-			}
-		case []any:
-			for _, item := range v {
-				if s, ok := item.(string); ok && s == want {
-					return true
-				}
-			}
+// checkForwarded cross-checks the headers Traefik adds. The route comes from
+// the forwardAuth URL, so a forwarded host that is not the route's host means
+// the middleware is attached to the wrong router. Both headers are optional
+// because only Traefik sets them.
+func checkForwarded(h http.Header, route *Route) error {
+	if hosts := h.Values("X-Forwarded-Host"); len(hosts) > 0 {
+		// A comma means a coalesced list, whose first part could be read as
+		// the host and the rest as a port.
+		if len(hosts) > 1 || strings.Contains(hosts[0], ",") {
+			return errors.New("repeated X-Forwarded-Host")
+		}
+		if normalizeHost(hosts[0]) != route.host {
+			return errors.New("forwarded host does not match the route")
 		}
 	}
-	return false
+	if protos := h.Values("X-Forwarded-Proto"); len(protos) > 0 {
+		if len(protos) > 1 || !strings.EqualFold(protos[0], "https") {
+			return errors.New("forwarded scheme is not https")
+		}
+	}
+	return nil
+}
+
+// normalizeHost lowercases a host and drops a port, IPv6 brackets and a
+// trailing dot, to compare it with url.URL.Hostname of the resource.
+func normalizeHost(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.TrimSuffix(host, ".")
 }
 
 // metadata serves RFC 9728 metadata. The resource is rebuilt from the Host
@@ -328,6 +323,8 @@ func (g *Gate) metadata(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=300")
+		// The document is public; browser-based MCP clients fetch it cross-origin.
+		w.Header().Set("Access-Control-Allow-Origin", "*")
 		_ = json.NewEncoder(w).Encode(doc)
 		return
 	}
