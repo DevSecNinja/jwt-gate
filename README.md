@@ -1,5 +1,154 @@
 # jwt-gate
 
-Traefik ForwardAuth server that validates bearer JWTs per route and serves
-RFC 9728 Protected Resource Metadata. The first version lands through a pull
-request.
+A small ForwardAuth server for [Traefik](https://doc.traefik.io/traefik/middlewares/http/forwardauth/).
+For each protected route it validates an OAuth 2.0 bearer JWT, checks the
+audience and a required scope, and can swap the client's token for a static
+upstream token. It also serves the
+[RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) Protected Resource Metadata
+that MCP clients and other OAuth clients use to discover the authorization
+server.
+
+It was written for [Pocket ID](https://pocket-id.org) API access tokens in
+front of MCP servers that only accept a static bearer, but it is not specific
+to either: any issuer with OpenID discovery and a JWKS works, and any HTTP API
+behind Traefik can be gated.
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant T as Traefik
+    participant G as jwt-gate
+    participant U as Upstream
+    C->>T: POST /mcp (Authorization: Bearer JWT)
+    T->>G: GET /verify/route (original headers)
+    alt valid JWT, aud and scope
+        G-->>T: 200, Authorization: Bearer upstream token
+        T->>U: POST /mcp with the upstream token
+    else missing or invalid
+        G-->>T: 401 or 403 with WWW-Authenticate
+        T-->>C: 401 or 403 with WWW-Authenticate
+    end
+```
+
+- **Signature:** keys come from the issuer's JWKS, found through
+  `<issuer>/.well-known/openid-configuration` (or `jwks_url`). The keys are
+  refreshed every 15 minutes, and a token with an unknown key ID triggers
+  one refetch, at most once a minute. Redirects are never followed, and
+  keys marked `use: enc` are ignored.
+- **Claims:** `iss` must equal the configured issuer, `aud` must contain the
+  route's `resource`, `exp` is required, and `nbf` and `iat` are checked,
+  all with the configured leeway. Only the configured asymmetric algorithms
+  are accepted (default `RS256`); HMAC and `none` cannot be configured.
+- **Scope:** the route's scope must be in `scp` (an array or a
+  space-separated string) or in `scope`.
+- **Token source:** only the `Authorization` header, exactly once, with the
+  `Bearer` scheme followed by one or more spaces. Query strings, form
+  bodies and cookies are never read.
+- **Refusals** carry an [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750)
+  challenge pointing at the route's metadata, for example
+  `Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", scope="read:metrics", error="invalid_token"`.
+  A request without a token gets the challenge without an error code.
+- **Fail closed:** until the signing keys are loaded, every verification
+  answers 503. There is no fallback to another credential.
+- **Logging:** one JSON line per decision on stdout, with the route, the
+  forwarded method, host, URI and client IP, and for verified tokens `sub`,
+  `client_id` and `jti`. Tokens are never logged.
+
+## Endpoints
+
+| Path                                               | Purpose                                                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 404 for an unknown route, 503 before keys load |
+| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route       |
+| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                  |
+| `GET /readyz`                                      | 200 once signing keys are loaded                                                                             |
+
+## Configuration
+
+A JSON file, `/config/jwt-gate.json` by default (`-config`). `${VAR}`
+references are expanded from the environment first. Unknown fields and data
+after the JSON object are rejected, and the server refuses to start on any
+invalid value.
+
+| Field                              | Required | Meaning                                                                                                                                                             |
+| ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issuer`                           | yes      | Exact `iss` value and discovery base, `https` only                                                                                                                  |
+| `jwks_url`                         | no       | JWKS URL instead of discovery                                                                                                                                       |
+| `algorithms`                       | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
+| `leeway`                           | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
+| `routes.<name>.resource`           | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
+| `routes.<name>.scope`              | yes      | One scope the token must carry                                                                                                                                      |
+| `routes.<name>.resource_name`      | no       | Name in the metadata                                                                                                                                                |
+| `routes.<name>.upstream_token_env` | no       | Environment variable with the upstream token (at least 32 characters). On success the gate returns it as `Authorization: Bearer <token>`                            |
+
+Route names are lowercase letters, digits and dashes. See
+[`examples/jwt-gate.json`](examples/jwt-gate.json).
+
+## Traefik
+
+ForwardAuth middleware per route, with `Authorization` copied back from the
+gate so the client's JWT never reaches the upstream:
+
+```yaml
+http:
+  middlewares:
+    api-jwt:
+      forwardAuth:
+        address: http://jwt-gate:8080/verify/my-api
+        authResponseHeaders:
+          - Authorization
+```
+
+Route the metadata path of each protected host to the gate:
+
+```yaml
+http:
+  routers:
+    my-api-metadata:
+      rule: Host(`api.example.com`) && Path(`/.well-known/oauth-protected-resource/mcp`) && Method(`GET`)
+      service: jwt-gate
+```
+
+When a route has no `upstream_token_env`, the gate returns no `Authorization`
+header. Traefik removes every header listed in `authResponseHeaders` before it
+copies them from the auth response, so for such a route leave `Authorization`
+out of `authResponseHeaders` if the upstream should still receive the
+client's JWT.
+
+## Running
+
+```sh
+docker run --read-only --cap-drop ALL --security-opt no-new-privileges \
+    -v ./jwt-gate.json:/config/jwt-gate.json:ro \
+    -e DOMAINNAME=example.com -e MY_API_TOKEN \
+    ghcr.io/devsecninja/jwt-gate:<YYYY.MM.DD>@sha256:<digest>
+```
+
+The image runs as `65532:65532` on a Docker Hardened static base and needs
+no writable path.
+
+## Image
+
+`.github/workflows/build.yml` runs the tests, builds the image, gates on
+Trivy (any fixable HIGH or CRITICAL finding fails the build) and publishes
+`ghcr.io/devsecninja/jwt-gate` with SBOM and provenance attestations. Each
+publish gets a `YYYY.MM.DD` tag that never moves, plus a commit tag and
+`latest`. This repository does not soak; consumers pin by digest and soak
+new tags. Verify an image with:
+
+```sh
+gh attestation verify oci://ghcr.io/devsecninja/jwt-gate@sha256:<digest> --owner DevSecNinja
+```
+
+## Development
+
+```sh
+go test -race ./...
+go vet ./...
+```
+
+## License
+
+[MIT](LICENSE)

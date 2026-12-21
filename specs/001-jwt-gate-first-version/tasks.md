@@ -15,31 +15,31 @@ lands.
 
 ## Phase 1: Setup (#2)
 
-- [ ] T001 Initialise the Go module `github.com/DevSecNinja/jwt-gate` (go 1.27.5) with golang-jwt, keyfunc, jwkset and x/time pinned in go.mod
-- [ ] T002 [P] Dockerfile: golang builder and `dhi.io/static` runtime by digest, UID 65532, `HEALTHCHECK` with the `healthcheck` subcommand
-- [ ] T003 [P] .github/workflows/build.yml: tests with `-race`, OCI build, Trivy gate, SBOM and provenance, publish by digest, `YYYY.MM.DD` tag, PR dry run
-- [ ] T004 [P] Renovate rules for the golang digest, DHI tags and manual merges of the JWT libraries in renovate.json5
+- [x] T001 Initialise the Go module `github.com/DevSecNinja/jwt-gate` (go 1.27.5) with golang-jwt, keyfunc, jwkset and x/time pinned in go.mod
+- [x] T002 [P] Dockerfile: golang builder and `dhi.io/static` runtime by digest, UID 65532, `HEALTHCHECK` with the `healthcheck` subcommand
+- [x] T003 [P] .github/workflows/build.yml: tests with `-race`, OCI build, Trivy gate, SBOM and provenance, publish by digest, `YYYY.MM.DD` tag, PR dry run
+- [x] T004 [P] Renovate rules for the golang digest, DHI tags and manual merges of the JWT libraries in renovate.json5
 
 ## Phase 2: Foundational (#2, blocks all stories)
 
-- [ ] T005 Test issuer in internal/gate/gate_test.go: discovery and JWKS server, RSA key rotation, token minting with claim overrides
-- [ ] T006 Config parsing and validation in internal/gate/config.go: issuer, algorithms, leeway, routes, canonical resources
-- [ ] T007 Key loading through discovery with an issuer match and periodic refresh in internal/gate/gate.go
+- [x] T005 Test issuer in internal/gate/gate_test.go: discovery and JWKS server, RSA key rotation, token minting with claim overrides
+- [x] T006 Config parsing and validation in internal/gate/config.go: issuer, algorithms, leeway, routes, canonical resources
+- [x] T007 Key loading through discovery with an issuer match and periodic refresh in internal/gate/gate.go
 
 **Checkpoint**: config and keys load; nothing is served yet.
 
 ## Phase 3: User Story 1 - Valid token reaches the API (P1) MVP
 
-- [ ] T008 [US1] Allow test: 200 and `Authorization: Bearer <upstream token>` in internal/gate/gate_test.go (#2)
-- [ ] T009 [US1] `/verify/<route>` handler, bearer extraction and upstream token injection in internal/gate/gate.go (#2)
-- [ ] T010 [US1] Decision log test: route, `sub`, `client_id`, `jti` present; token, upstream token and query absent (T38) (#2)
+- [x] T008 [US1] Allow test: 200 and `Authorization: Bearer <upstream token>` in internal/gate/gate_test.go (#2)
+- [x] T009 [US1] `/verify/<route>` handler, bearer extraction and upstream token injection in internal/gate/gate.go (#2)
+- [x] T010 [US1] Decision log test: route, `sub`, `client_id`, `jti` present; token, upstream token and query absent (T38) (#2)
 
 **Checkpoint**: MVP allows valid requests.
 
 ## Phase 4: User Story 2 - Everything else is denied (P1)
 
-- [ ] T011 [US2] Deny table: no token, Basic, two headers, garbage, wrong audience, cross-route, missing scope, expiry, no `exp`, `nbf`, future `iat`, wrong issuer, other issuer's key, `alg: none`, HMAC with the public key, ES256 not allowed, query and cookie tokens, unknown route, 503 before keys load (#2)
-- [ ] T012 [US2] Review fixes with tests: no redirects for discovery and JWKS (T42), encryption-only keys unusable (T11), trailing config data rejected (T44), `Bearer 1*SP` accepted and tab rejected (T29) (#2)
+- [x] T011 [US2] Deny table: no token, Basic, two headers, garbage, wrong audience, cross-route, missing scope, expiry, no `exp`, `nbf`, future `iat`, wrong issuer, other issuer's key, `alg: none`, HMAC with the public key, ES256 not allowed, query and cookie tokens, unknown route, 503 before keys load (#2)
+- [x] T012 [US2] Review fixes with tests: no redirects for discovery and JWKS (T42), encryption-only keys unusable (T11), trailing config data rejected (T44), `Bearer 1*SP` accepted and tab rejected (T29) (#2)
 - [ ] T013 [P] [US2] Tests T07, T08, T09, T12, T13, T14, T15, T20, T24, T25 in internal/gate/token_test.go (hardening 1)
 - [ ] T014 [US2] JOSE header pre-checks (`typ`, `kid`, `crit`, embedded keys) and claim post-checks (`iat`, lifetime, `sub`, `client_id`, `jti`, `allowed_clients`) in internal/gate/token.go; `max_token_lifetime` and `allowed_clients` in config.go (hardening 1)
 - [ ] T015 [US2] Tests T19 and scope read from `scope` only, as whole space-delimited values (hardening 1)
@@ -55,12 +55,12 @@ lands.
 
 ## Phase 5: User Story 3 - The Copilot app discovers how to sign in (P2)
 
-- [ ] T023 [US3] Metadata test and handler: document fields, host selection, 404s, challenge URL equals the served URL (#2)
+- [x] T023 [US3] Metadata test and handler: document fields, host selection, 404s, challenge URL equals the served URL (#2)
 - [ ] T024 [US3] `Access-Control-Allow-Origin: *` on the metadata (hardening 1)
 
 ## Phase 6: User Story 4 - Operable, hardened deployment (P3)
 
-- [ ] T025 [US4] `/healthz`, `/readyz` and the `healthcheck` subcommand (#2)
+- [x] T025 [US4] `/healthz`, `/readyz` and the `healthcheck` subcommand (#2)
 - [ ] T026 [P] [US4] Server construction with timeouts in internal/gate/server.go and test T43 (hardening 2)
 - [ ] T027 [US4] `check-config` subcommand and cmd/jwt-gate/main_test.go for `check-config` and `healthcheck` exit codes (hardening 2)
 - [ ] T028 [P] [US4] Stricter .golangci.yml: gosec, errorlint, noctx, bodyclose and friends (hardening 2)
