@@ -20,6 +20,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 go build -ldflags "-s -w" -trimpath -o /out/jwt-gate ./cmd/jwt-gate
 
+# checkov:skip=CKV_DOCKER_7: RUNTIME_IMAGE above pins the tag and digest; checkov cannot resolve the ARG.
 FROM ${RUNTIME_IMAGE}
 ARG RUNTIME_IMAGE
 ARG REVISION=unknown

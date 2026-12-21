@@ -50,7 +50,7 @@ func newIssuer(t *testing.T) *issuer {
 	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
 		is.mu.Lock()
 		defer is.mu.Unlock()
-		var keys []map[string]string
+		keys := make([]map[string]string, 0, len(is.keys))
 		for kid, k := range is.keys {
 			keys = append(keys, map[string]string{
 				"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256",
@@ -148,8 +148,8 @@ func newGate(t *testing.T, is *issuer) *Gate {
 	return g
 }
 
-func do(g *Gate, method, target string, header http.Header) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, target, nil)
+func do(g *Gate, target string, header http.Header) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, target, nil)
 	for k, vs := range header {
 		for _, v := range vs {
 			req.Header.Add(k, v)
@@ -167,7 +167,7 @@ func bearer(tok string) http.Header {
 func TestVerifyAllowsAndSwapsToken(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
-	rec := do(g, http.MethodGet, "/verify/metrics", bearer(is.token(t, "k1", nil)))
+	rec := do(g, "/verify/metrics", bearer(is.token(t, "k1", nil)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d, body %q", rec.Code, rec.Body)
 	}
@@ -180,7 +180,7 @@ func TestVerifyAcceptsSpaceSeparatedScope(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
 	tok := is.token(t, "k1", jwt.MapClaims{"scp": nil, "scope": "openid read:metrics"})
-	if rec := do(g, http.MethodGet, "/verify/metrics", bearer(tok)); rec.Code != http.StatusOK {
+	if rec := do(g, "/verify/metrics", bearer(tok)); rec.Code != http.StatusOK {
 		t.Fatalf("status %d", rec.Code)
 	}
 }
@@ -189,7 +189,7 @@ func TestVerifyWithoutUpstreamTokenSetsNoAuthorization(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
 	tok := is.token(t, "k1", jwt.MapClaims{"aud": logsResource, "scp": []string{"read:logs"}})
-	rec := do(g, http.MethodGet, "/verify/logs", bearer(tok))
+	rec := do(g, "/verify/logs", bearer(tok))
 	if rec.Code != http.StatusOK || rec.Header().Get("Authorization") != "" {
 		t.Fatalf("status %d, Authorization %q", rec.Code, rec.Header().Get("Authorization"))
 	}
@@ -246,7 +246,7 @@ func TestVerifyRejects(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := do(g, http.MethodGet, "/verify/"+tc.route, tc.header)
+			rec := do(g, "/verify/"+tc.route, tc.header)
 			if rec.Code != tc.status {
 				t.Fatalf("status %d, want %d", rec.Code, tc.status)
 			}
@@ -269,6 +269,111 @@ func TestVerifyRejects(t *testing.T) {
 	}
 }
 
+func TestBearerSeparator(t *testing.T) {
+	is := newIssuer(t)
+	g := newGate(t, is)
+	tok := is.token(t, "k1", nil)
+	for _, tc := range []struct {
+		header string
+		status int
+	}{
+		{"Bearer  " + tok, http.StatusOK},
+		{"bearer   " + tok, http.StatusOK},
+		{"Bearer\t" + tok, http.StatusUnauthorized},
+		{"Bearer " + tok + " x", http.StatusUnauthorized},
+		{"Bearer   ", http.StatusUnauthorized},
+	} {
+		rec := do(g, "/verify/metrics", http.Header{"Authorization": {tc.header}})
+		if rec.Code != tc.status {
+			t.Errorf("%q: status %d, want %d", strings.ReplaceAll(tc.header, tok, "<token>"), rec.Code, tc.status)
+		}
+	}
+}
+
+// jwksServer serves keys as given, with discovery pointing at them.
+func jwksServer(t *testing.T, keys []map[string]string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": srv.URL + "/jwks"})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func rsaJWK(k *rsa.PrivateKey, kid, use string) map[string]string {
+	m := map[string]string{
+		"kty": "RSA", "kid": kid, "alg": "RS256",
+		"n": base64.RawURLEncoding.EncodeToString(k.N.Bytes()),
+		"e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(k.E)).Bytes()),
+	}
+	if use != "" {
+		m["use"] = use
+	}
+	return m
+}
+
+func TestKeyUse(t *testing.T) {
+	enc, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noUse, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := jwksServer(t, []map[string]string{rsaJWK(enc, "enc", "enc"), rsaJWK(noUse, "plain", "")})
+	g := New(testConfig(t, srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)), srv.Client())
+	if err := g.loadKeys(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	claims := jwt.MapClaims{"iss": srv.URL, "aud": metricsResource, "scp": "read:metrics", "sub": "u",
+		"iat": now.Unix(), "exp": now.Add(time.Minute).Unix()}
+	sign := func(key *rsa.PrivateKey, kid string) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+		tok.Header["kid"] = kid
+		s, err := tok.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if rec := do(g, "/verify/metrics", bearer(sign(enc, "enc"))); rec.Code != http.StatusUnauthorized {
+		t.Errorf("encryption-only key: status %d, want 401", rec.Code)
+	}
+	if rec := do(g, "/verify/metrics", bearer(sign(noUse, "plain"))); rec.Code != http.StatusOK {
+		t.Errorf("key without use: status %d, want 200", rec.Code)
+	}
+}
+
+func TestKeyLoadingDoesNotFollowRedirects(t *testing.T) {
+	is := newIssuer(t)
+	redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, is.srv.URL+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(redirect.Close)
+
+	cfg := testConfig(t, is.srv.URL)
+	cfg.JWKSURL = redirect.URL + "/.well-known/jwks.json"
+	g := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), redirect.Client())
+	if err := g.loadKeys(t.Context()); err == nil {
+		t.Fatal("JWKS behind a redirect loaded")
+	}
+
+	cfg = testConfig(t, is.srv.URL)
+	cfg.Issuer = redirect.URL
+	g = New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), redirect.Client())
+	if err := g.loadKeys(t.Context()); err == nil || !strings.Contains(err.Error(), "status 302") {
+		t.Fatalf("discovery behind a redirect: err = %v", err)
+	}
+}
+
 func TestVerifyIgnoresTokensOutsideTheHeader(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
@@ -285,7 +390,7 @@ func TestVerifyIgnoresTokensOutsideTheHeader(t *testing.T) {
 func TestVerifyUnknownRoute(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
-	rec := do(g, http.MethodGet, "/verify/nope", bearer(is.token(t, "k1", nil)))
+	rec := do(g, "/verify/nope", bearer(is.token(t, "k1", nil)))
 	if rec.Code != http.StatusNotFound || rec.Header().Get("Authorization") != "" {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -294,13 +399,13 @@ func TestVerifyUnknownRoute(t *testing.T) {
 func TestVerifyFailsClosedBeforeKeysLoad(t *testing.T) {
 	is := newIssuer(t)
 	g := New(testConfig(t, is.srv.URL), slog.New(slog.NewTextHandler(io.Discard, nil)), is.srv.Client())
-	if rec := do(g, http.MethodGet, "/verify/metrics", bearer(is.token(t, "k1", nil))); rec.Code != http.StatusServiceUnavailable {
+	if rec := do(g, "/verify/metrics", bearer(is.token(t, "k1", nil))); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status %d", rec.Code)
 	}
-	if rec := do(g, http.MethodGet, "/readyz", nil); rec.Code != http.StatusServiceUnavailable {
+	if rec := do(g, "/readyz", nil); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("readyz %d", rec.Code)
 	}
-	if rec := do(g, http.MethodGet, "/healthz", nil); rec.Code != http.StatusOK {
+	if rec := do(g, "/healthz", nil); rec.Code != http.StatusOK {
 		t.Fatalf("healthz %d", rec.Code)
 	}
 }
@@ -309,7 +414,7 @@ func TestKeyRotationRefetchesUnknownKeyID(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
 	is.addKey(t, "k2")
-	if rec := do(g, http.MethodGet, "/verify/metrics", bearer(is.token(t, "k2", nil))); rec.Code != http.StatusOK {
+	if rec := do(g, "/verify/metrics", bearer(is.token(t, "k2", nil))); rec.Code != http.StatusOK {
 		t.Fatalf("token with a new key ID: status %d", rec.Code)
 	}
 }
@@ -389,6 +494,8 @@ func TestParseConfigRejects(t *testing.T) {
 		"missing upstream": `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "MISSING"}}}`,
 		"short upstream":   `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "SHORT"}}}`,
 		"leeway too long":  `{"issuer": "https://id.example.test", "leeway": "1h", "routes": {` + route + `}}`,
+		"trailing object":  `{"issuer": "https://id.example.test", "routes": {` + route + `}} {"issuer": "https://other.example.test"}`,
+		"trailing garbage": `{"issuer": "https://id.example.test", "routes": {` + route + `}} garbage`,
 		"duplicate resource": `{"issuer": "https://id.example.test", "routes": {"a": {"resource": "https://a.example.test/mcp", "scope": "x"},
 			"b": {"resource": "https://a.example.test/mcp", "scope": "y"}}}`,
 	}
@@ -441,7 +548,7 @@ func TestDecisionLogOmitsQueryAndTokens(t *testing.T) {
 	tok := is.token(t, "k1", nil)
 	h := bearer(tok)
 	h.Set("X-Forwarded-Uri", "/mcp?access_token=secret-in-query#frag")
-	if rec := do(g, http.MethodGet, "/verify/metrics", h); rec.Code != http.StatusOK {
+	if rec := do(g, "/verify/metrics", h); rec.Code != http.StatusOK {
 		t.Fatalf("status %d", rec.Code)
 	}
 	logged := buf.String()

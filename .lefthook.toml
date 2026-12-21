@@ -1,0 +1,82 @@
+# Based on DevSecNinja/.github config-sync/templates/.lefthook.toml (main
+# 16e0fee6), with Go hooks in the style of DevSecNinja/config-sidecar. Run with
+# `mise exec -- lefthook run pre-commit`.
+[pre-commit]
+parallel = true
+
+[pre-commit.commands.actionlint]
+run = "mise exec -- actionlint {staged_files}"
+glob = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+
+[pre-commit.commands.checkov]
+run = "mise exec -- checkov --skip-download -d ."
+
+# Formatters with stage_fixed run through scripts/lefthook-stage-fixed.sh, which
+# config-sync ships: it fails on paths that `git add` would read as pathspec
+# patterns and leaves out symlinks. See "Formatter hooks and stage_fixed" in
+# config-sync/templates/README.md in DevSecNinja/.github.
+# lefthook's default "**/" needs at least one directory, so each glob also lists
+# the root pattern, and each command passes "--" before the paths so a root
+# file such as -x.sh isn't read as an option.
+[pre-commit.commands.format-yaml]
+run = "bash scripts/lefthook-stage-fixed.sh 'mise exec -- yamlfmt --' {staged_files}"
+glob = ["*.yaml", "*.yml", "**/*.yaml", "**/*.yml"]
+stage_fixed = true
+
+[pre-commit.commands.gitleaks]
+run = "mise exec -- gitleaks git --staged --redact"
+
+[pre-commit.commands.shellcheck]
+run = "mise exec -- shellcheck -- {staged_files}"
+glob = ["*.sh", "**/*.sh"]
+# Spec Kit scripts are vendored from github/spec-kit; keep them byte for byte.
+exclude = [".specify/**"]
+
+[pre-commit.commands.shfmt]
+run = "bash scripts/lefthook-stage-fixed.sh 'mise exec -- shfmt --write --' {staged_files}"
+glob = ["*.sh", "**/*.sh"]
+# Spec Kit scripts are vendored from github/spec-kit; keep them byte for byte.
+exclude = [".specify/**"]
+stage_fixed = true
+
+[pre-commit.commands.trivy]
+run = "mise exec -- trivy fs --scanners misconfig,secret ."
+
+[pre-commit.commands.yamllint]
+run = "mise exec -- yamllint -- {staged_files}"
+glob = ["*.yaml", "*.yml", "**/*.yaml", "**/*.yml"]
+
+[pre-commit.commands.zizmor]
+run = "mise exec -- zizmor {staged_files}"
+glob = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+
+# --allow-no-files: dprint.json excludes some Markdown (CHANGELOG.md, synced
+# instructions); without it a commit that stages only those fails with exit 14.
+[pre-commit.commands.dprint]
+run = "bash scripts/lefthook-stage-fixed.sh 'mise exec -- dprint fmt --allow-no-files --' {staged_files}"
+glob = ["*.md", "**/*.md"]
+stage_fixed = true
+
+[pre-commit.commands.format-go]
+run = "bash scripts/lefthook-stage-fixed.sh 'mise exec -- gofmt -w --' {staged_files}"
+glob = ["*.go", "**/*.go"]
+stage_fixed = true
+
+# The Go hooks do nothing until the module exists (go.mod).
+[pre-commit.commands.golangci-lint]
+run = "[ ! -f go.mod ] || mise exec -- golangci-lint run ./..."
+glob = ["*.go", "**/*.go", "go.mod", "go.sum", ".golangci.yml", ".mise.toml"]
+
+# Go's test cache reruns only the packages whose inputs changed, including the
+# packages that import a changed one, so `go test ./...` is already scoped.
+[pre-commit.commands.go-test]
+run = "[ ! -f go.mod ] || timeout 300 mise exec -- go test -race ./..."
+glob = ["*.go", "**/*.go", "go.mod", "go.sum", "testdata/**", "**/testdata/**", ".mise.toml"]
+
+# Blocks a push whose branch conflicts with its PR's base, before CI runs.
+# config-sync ships the script; `bash` runs it whatever its file mode.
+# use_stdin passes Git's ref updates to the script. See "Pre-push conflict
+# check" in config-sync/templates/README.md in DevSecNinja/.github.
+[pre-push.commands.conflict-check]
+run = "bash scripts/pre-push-conflict-check.sh {1} {2}"
+use_stdin = true

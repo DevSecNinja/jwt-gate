@@ -44,11 +44,15 @@ type Gate struct {
 
 // New returns a Gate for a validated configuration. client is used for the
 // discovery and JWKS requests; nil means a client with a 10 second timeout.
+// Redirects are never followed, whatever the client's own policy: a redirect
+// could move the key source to plain HTTP or to another host.
 func New(cfg *Config, log *slog.Logger, client *http.Client) *Gate {
-	if client == nil {
-		client = &http.Client{Timeout: httpTimeout}
+	c := http.Client{Timeout: httpTimeout}
+	if client != nil {
+		c = *client
 	}
-	g := &Gate{cfg: cfg, log: log, client: client, mux: http.NewServeMux()}
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	g := &Gate{cfg: cfg, log: log, client: &c, mux: http.NewServeMux()}
 	g.mux.HandleFunc("GET /healthz", g.healthz)
 	g.mux.HandleFunc("GET /readyz", g.readyz)
 	g.mux.HandleFunc("/verify/{route}", g.verify)
@@ -131,7 +135,9 @@ func (g *Gate) loadKeys(ctx context.Context) (err error) {
 	if len(keys) == 0 {
 		return fmt.Errorf("jwks %s holds no keys", jwksURL)
 	}
-	kf, err := keyfunc.New(keyfunc.Options{Ctx: ctx, Storage: store})
+	// Without a whitelist keyfunc ignores "use", so an encryption key could
+	// verify tokens. Signing keys and keys without "use" are allowed.
+	kf, err := keyfunc.New(keyfunc.Options{Ctx: ctx, Storage: store, UseWhitelist: []jwkset.USE{jwkset.UseSig, ""}})
 	if err != nil {
 		return fmt.Errorf("keyfunc: %w", err)
 	}
@@ -270,6 +276,8 @@ func bearerToken(r *http.Request) (string, error) {
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return "", errors.New("authorization scheme is not Bearer")
 	}
+	// RFC 6750 section 2.1: one or more spaces separate the scheme and token.
+	token = strings.TrimLeft(token, " ")
 	if token == "" || len(token) > maxTokenSize || strings.ContainsAny(token, " \t") {
 		return "", errors.New("malformed bearer token")
 	}

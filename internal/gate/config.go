@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path"
@@ -84,8 +85,8 @@ var (
 )
 
 // LoadConfig reads, expands and validates a configuration file.
-func LoadConfig(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
+func LoadConfig(file string) (*Config, error) {
+	raw, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
 	}
@@ -101,6 +102,10 @@ func ParseConfig(raw []byte, getenv func(string) string) (*Config, error) {
 	var cfg Config
 	if err := dec.Decode(&cfg); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	// Anything after the object, even a second valid one, is an error.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("parse config: unexpected data after the JSON object")
 	}
 	if err := cfg.validate(getenv); err != nil {
 		return nil, err

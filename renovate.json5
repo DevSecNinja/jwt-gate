@@ -32,7 +32,7 @@
       rebaseWhen: "auto",
     },
     {
-      // The Go builder is the floating golang:1.27-alpine tag pinned by
+      // The Go builder is a floating golang:<minor>-alpine tag pinned by
       // digest. The shared rules disable digest-only updates, which would
       // freeze the compiled standard library at whatever patch release the
       // digest held. Follow its patch releases by digest, in the weekly

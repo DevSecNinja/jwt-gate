@@ -33,52 +33,55 @@ sequenceDiagram
 ```
 
 - **Signature:** keys come from the issuer's JWKS, found through
-    `<issuer>/.well-known/openid-configuration` (or `jwks_url`). The keys are
-    refreshed every 15 minutes, and a token with an unknown key ID triggers
-    one refetch, at most once a minute.
+  `<issuer>/.well-known/openid-configuration` (or `jwks_url`). The keys are
+  refreshed every 15 minutes, and a token with an unknown key ID triggers
+  one refetch, at most once a minute. Redirects are never followed, and
+  keys marked `use: enc` are ignored.
 - **Claims:** `iss` must equal the configured issuer, `aud` must contain the
-    route's `resource`, `exp` is required, and `nbf` and `iat` are checked,
-    all with the configured leeway. Only the configured asymmetric algorithms
-    are accepted (default `RS256`); HMAC and `none` cannot be configured.
+  route's `resource`, `exp` is required, and `nbf` and `iat` are checked,
+  all with the configured leeway. Only the configured asymmetric algorithms
+  are accepted (default `RS256`); HMAC and `none` cannot be configured.
 - **Scope:** the route's scope must be in `scp` (an array or a
-    space-separated string) or in `scope`.
+  space-separated string) or in `scope`.
 - **Token source:** only the `Authorization` header, exactly once, with the
-    `Bearer` scheme. Query strings, form bodies and cookies are never read.
+  `Bearer` scheme followed by one or more spaces. Query strings, form
+  bodies and cookies are never read.
 - **Refusals** carry an [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750)
-    challenge pointing at the route's metadata, for example
-    `Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", scope="read:metrics", error="invalid_token"`.
-    A request without a token gets the challenge without an error code.
+  challenge pointing at the route's metadata, for example
+  `Bearer resource_metadata="https://api.example.com/.well-known/oauth-protected-resource/mcp", scope="read:metrics", error="invalid_token"`.
+  A request without a token gets the challenge without an error code.
 - **Fail closed:** until the signing keys are loaded, every verification
-    answers 503. There is no fallback to another credential.
+  answers 503. There is no fallback to another credential.
 - **Logging:** one JSON line per decision on stdout, with the route, the
-    forwarded method, host, URI and client IP, and for verified tokens `sub`,
-    `client_id` and `jti`. Tokens are never logged.
+  forwarded method, host, URI and client IP, and for verified tokens `sub`,
+  `client_id` and `jti`. Tokens are never logged.
 
 ## Endpoints
 
-| Path                                             | Purpose                                                                                       |
-| ------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `/verify/<route>`                                | ForwardAuth target. 200 on success, 401/403 with a challenge, 404 for an unknown route, 503 before keys load |
-| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route |
-| `GET /healthz`                                   | Liveness, used by the image's `HEALTHCHECK`                                                   |
-| `GET /readyz`                                    | 200 once signing keys are loaded                                                              |
+| Path                                               | Purpose                                                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 404 for an unknown route, 503 before keys load |
+| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route       |
+| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                  |
+| `GET /readyz`                                      | 200 once signing keys are loaded                                                                             |
 
 ## Configuration
 
 A JSON file, `/config/jwt-gate.json` by default (`-config`). `${VAR}`
-references are expanded from the environment first. Unknown fields are
-rejected, and the server refuses to start on any invalid value.
+references are expanded from the environment first. Unknown fields and data
+after the JSON object are rejected, and the server refuses to start on any
+invalid value.
 
-| Field                           | Required | Meaning                                                                       |
-| ------------------------------- | -------- | ----------------------------------------------------------------------------- |
-| `issuer`                        | yes      | Exact `iss` value and discovery base, `https` only                            |
-| `jwks_url`                      | no       | JWKS URL instead of discovery                                                 |
-| `algorithms`                    | no       | Allowed signing algorithms; default `["RS256"]`                               |
-| `leeway`                        | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none |
-| `routes.<name>.resource`        | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
-| `routes.<name>.scope`           | yes      | One scope the token must carry                                                |
-| `routes.<name>.resource_name`   | no       | Name in the metadata                                                          |
-| `routes.<name>.upstream_token_env` | no    | Environment variable with the upstream token (at least 32 characters). On success the gate returns it as `Authorization: Bearer <token>` |
+| Field                              | Required | Meaning                                                                                                                                                             |
+| ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issuer`                           | yes      | Exact `iss` value and discovery base, `https` only                                                                                                                  |
+| `jwks_url`                         | no       | JWKS URL instead of discovery                                                                                                                                       |
+| `algorithms`                       | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
+| `leeway`                           | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
+| `routes.<name>.resource`           | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
+| `routes.<name>.scope`              | yes      | One scope the token must carry                                                                                                                                      |
+| `routes.<name>.resource_name`      | no       | Name in the metadata                                                                                                                                                |
+| `routes.<name>.upstream_token_env` | no       | Environment variable with the upstream token (at least 32 characters). On success the gate returns it as `Authorization: Bearer <token>`                            |
 
 Route names are lowercase letters, digits and dashes. See
 [`examples/jwt-gate.json`](examples/jwt-gate.json).
