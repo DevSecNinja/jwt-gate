@@ -100,6 +100,39 @@ func TestKeySetThreats(t *testing.T) {
 		}
 	})
 
+	t.Run("T10_concurrent_rotation", func(t *testing.T) {
+		is := newIssuer(t)
+		g := newGate(t, is)
+		is.addKey(t, "k2")
+		tok := is.token(t, "k2", nil)
+		before := is.fetches.Load()
+		var wg sync.WaitGroup
+		for range 20 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if rec := do(g, "/verify/metrics", bearer(tok)); rec.Code != http.StatusOK {
+					t.Errorf("token with the rotated key: status %d", rec.Code)
+				}
+			}()
+		}
+		wg.Wait()
+		if n := is.fetches.Load() - before; n != 1 {
+			t.Fatalf("%d key set fetches for one rotation, want 1", n)
+		}
+	})
+
+	t.Run("T26_refresh_before_stale", func(t *testing.T) {
+		for staleness, want := range map[time.Duration]time.Duration{15 * time.Minute: 450 * time.Second, time.Hour: 15 * time.Minute} {
+			g := New(testConfig(t, "https://id.example.test"), discard(), nil)
+			d := Duration(staleness)
+			g.cfg.JWKSMaxStaleness = &d
+			if got := g.refreshInterval(); got != want {
+				t.Errorf("staleness %s: refresh every %s, want %s", staleness, got, want)
+			}
+		}
+	})
+
 	t.Run("T11_unusable_keys", func(t *testing.T) {
 		weak, weakJWK := rsaKeyJWK(t, 1024, map[string]any{"kid": "weak"})
 		enc, encJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "enc", "use": "enc"})
@@ -108,15 +141,17 @@ func TestKeySetThreats(t *testing.T) {
 		ops, opsJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "ops", "key_ops": []string{"encrypt"}})
 		x5u, x5uJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "x5u", "x5u": "https://evil.example.test/cert"})
 		_, ecJWK := ecKeyJWK(t, elliptic.P384(), map[string]any{"kid": "ec-wrong-curve", "alg": "ES256"})
+		emptyOps, emptyOpsJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "empty-ops", "key_ops": []string{}})
+		private, privateJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "private", "p": "AQAB"})
 		good, goodJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "good", "use": nil, "key_ops": []string{"verify"}})
 		hmac := map[string]any{"kty": "oct", "kid": "hmac", "alg": "HS256", "k": base64.RawURLEncoding.EncodeToString([]byte("secret"))}
-		srv := jwksServer(t, keysJSON(weakJWK, encJWK, noAlgJWK, psJWK, opsJWK, x5uJWK, ecJWK, goodJWK, hmac))
+		srv := jwksServer(t, keysJSON(weakJWK, encJWK, noAlgJWK, psJWK, opsJWK, emptyOpsJWK, privateJWK, x5uJWK, ecJWK, goodJWK, hmac))
 		cfg := testConfig(t, srv.URL)
 		cfg.Algorithms = []string{"RS256", "ES256"}
 		g := loadedGate(t, cfg, srv.Client())
 		claims := jwt.MapClaims{"iss": srv.URL, "aud": metricsResource, "scope": "read:metrics", "sub": "u",
-			"client_id": "c", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()}
-		for kid, key := range map[string]*rsa.PrivateKey{"weak": weak, "enc": enc, "no-alg": noAlg, "ps": ps, "ops": ops, "x5u": x5u} {
+			"client_id": "c", "jti": "j", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()}
+		for kid, key := range map[string]*rsa.PrivateKey{"weak": weak, "enc": enc, "no-alg": noAlg, "ps": ps, "ops": ops, "empty-ops": emptyOps, "private": private, "x5u": x5u} {
 			if rec := do(g, "/verify/metrics", bearer(sign(t, jwt.SigningMethodRS256, key, kid, nil, claims))); rec.Code != http.StatusUnauthorized {
 				t.Errorf("key %s: status %d, want 401", kid, rec.Code)
 			}
@@ -159,8 +194,11 @@ func TestKeySetThreats(t *testing.T) {
 		_, ecAsRSA := ecKeyJWK(t, elliptic.P256(), map[string]any{"kid": "ec-rs", "alg": "RS256"})
 		_, rsaAsEC := rsaKeyJWK(t, 2048, map[string]any{"kid": "rs-ec", "alg": "ES256"})
 		_, wrongCurve := ecKeyJWK(t, elliptic.P384(), map[string]any{"kid": "p384", "alg": "ES256"})
+		_, emptyOps := rsaKeyJWK(t, 2048, map[string]any{"kid": "empty-ops", "key_ops": []string{}})
+		_, rsaPrivate := rsaKeyJWK(t, 2048, map[string]any{"kid": "rsa-private", "qi": "AQAB"})
 		_, good := rsaKeyJWK(t, 2048, map[string]any{"kid": "good"})
-		for name, m := range map[string]map[string]any{"enc": enc, "ec as RS256": ecAsRSA, "rsa as ES256": rsaAsEC, "P-384 as ES256": wrongCurve} {
+		for name, m := range map[string]map[string]any{"enc": enc, "ec as RS256": ecAsRSA, "rsa as ES256": rsaAsEC, "P-384 as ES256": wrongCurve,
+			"empty key_ops": emptyOps, "RSA private field": rsaPrivate} {
 			if _, err := g.usableKey(toMarshal(t, m)); err == nil {
 				t.Errorf("%s: key accepted", name)
 			}
@@ -235,7 +273,7 @@ func TestKeySetAlgorithms(t *testing.T) {
 	cfg.Algorithms = []string{"ES256"}
 	g := loadedGate(t, cfg, srv.Client())
 	claims := jwt.MapClaims{"iss": srv.URL, "aud": metricsResource, "scope": "read:metrics", "sub": "u",
-		"client_id": "c", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()}
+		"client_id": "c", "jti": "j", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()}
 	if rec := do(g, "/verify/metrics", bearer(sign(t, jwt.SigningMethodES256, ecKey, "ec", nil, claims))); rec.Code != http.StatusOK {
 		t.Fatalf("ES256: status %d", rec.Code)
 	}

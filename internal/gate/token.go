@@ -88,7 +88,9 @@ func (g *Gate) validate(raw string, route *Route, keyFor jwt.Keyfunc) (jwt.MapCl
 	if exp.Sub(iat.Time) > time.Duration(*g.cfg.MaxTokenLifetime) {
 		return nil, errors.New("token lifetime exceeds max_token_lifetime")
 	}
-	for _, key := range []string{"sub", "client_id"} {
+	// RFC 9068 section 2.2 requires all three. jti is not tracked: replay is
+	// bounded by the lifetime cap instead of a cache.
+	for _, key := range []string{"sub", "client_id", "jti"} {
 		if v, ok := claims[key].(string); !ok || v == "" {
 			return nil, fmt.Errorf("%s is missing", key)
 		}

@@ -270,6 +270,7 @@ func TestRoutingThreats(t *testing.T) {
 		{"T31_forwarded_host_of_another_route", "/verify/metrics", with(ok, "X-Forwarded-Host", "logs.example.test"), http.StatusForbidden},
 		{"T31_forwarded_host_suffix", "/verify/metrics", with(ok, "X-Forwarded-Host", "metrics.example.test.evil.example"), http.StatusForbidden},
 		{"T32_repeated_forwarded_host", "/verify/metrics", with(ok, "X-Forwarded-Host", "metrics.example.test", "metrics.example.test"), http.StatusForbidden},
+		{"T32_comma_joined_forwarded_host", "/verify/metrics", with(ok, "X-Forwarded-Host", "metrics.example.test:443, logs.example.test"), http.StatusForbidden},
 		{"T32_repeated_forwarded_proto", "/verify/metrics", with(ok, "X-Forwarded-Proto", "https", "https"), http.StatusForbidden},
 		{"T33_host_uppercase", "/verify/metrics", with(ok, "X-Forwarded-Host", "METRICS.example.test"), http.StatusOK},
 		{"T33_host_with_port", "/verify/metrics", with(ok, "X-Forwarded-Host", "metrics.example.test:443"), http.StatusOK},
@@ -297,6 +298,18 @@ func TestRoutingThreats(t *testing.T) {
 			}
 		})
 	}
+	t.Run("T33_host_forms", func(t *testing.T) {
+		for in, want := range map[string]string{
+			"[2001:db8::1]":             "2001:db8::1",
+			"[2001:DB8::1]:443":         "2001:db8::1",
+			"Metrics.Example.Test.:443": "metrics.example.test",
+			" metrics.example.test ":    "metrics.example.test",
+		} {
+			if got := normalizeHost(in); got != want {
+				t.Errorf("normalizeHost(%q) = %q, want %q", in, got, want)
+			}
+		}
+	})
 	t.Run("T36_invalid_token_stays_invalid", func(t *testing.T) {
 		h := with(bearer("a.b.c"), "X-Forwarded-Uri", "/mcp")
 		if rec := do(g, "/verify/metrics", h); rec.Code != http.StatusUnauthorized {

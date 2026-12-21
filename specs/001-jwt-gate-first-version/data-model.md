@@ -5,16 +5,16 @@ configuration (one JSON object) and the per-request decision.
 
 ## Config (root)
 
-| Field                | Type              | Required | Default     | Rules                                                        |
-| -------------------- | ----------------- | -------- | ----------- | ------------------------------------------------------------ |
-| `issuer`             | string            | yes      |             | `https`, no user info, query or fragment; exact `iss`        |
-| `jwks_url`           | string            | no       | discovery   | `https`; skips OpenID discovery                              |
-| `algorithms`         | list of string    | no       | `["RS256"]` | subset of RS256/384/512, PS256/384/512, ES256/384/512, EdDSA |
-| `leeway`             | duration          | no       | `30s`       | 0 to 5m; `0s` means none                                     |
-| `max_token_lifetime` | duration          | no       | `1h`        | 1m to 24h; caps `exp - iat`                                  |
-| `jwks_max_staleness` | duration          | no       | `1h`        | 15m to 24h; older keys make the gate not ready               |
-| `allow_http_issuer`  | bool              | no       | false       | tests only: permits `http` issuer and JWKS URLs              |
-| `routes`             | map name -> Route | yes      |             | at least one; names match `^[a-z0-9][a-z0-9-]{0,62}$`        |
+| Field                | Type              | Required | Default     | Rules                                                            |
+| -------------------- | ----------------- | -------- | ----------- | ---------------------------------------------------------------- |
+| `issuer`             | string            | yes      |             | `https`, no user info, query or fragment; exact `iss`            |
+| `jwks_url`           | string            | no       | discovery   | `https`, no user info, query or fragment; skips OpenID discovery |
+| `algorithms`         | list of string    | no       | `["RS256"]` | subset of RS256/384/512, PS256/384/512, ES256/384/512, EdDSA     |
+| `leeway`             | duration          | no       | `30s`       | 0 to 5m; `0s` means none                                         |
+| `max_token_lifetime` | duration          | no       | `1h`        | 1m to 24h; caps `exp - iat`                                      |
+| `jwks_max_staleness` | duration          | no       | `1h`        | 15m to 24h; older keys make the gate not ready                   |
+| `allow_http_issuer`  | bool              | no       | false       | tests only: permits `http` issuer and JWKS URLs                  |
+| `routes`             | map name -> Route | yes      |             | at least one; names match `^[a-z0-9][a-z0-9-]{0,62}$`            |
 
 Durations are Go duration strings (`"30s"`, `"10m"`).
 
@@ -51,11 +51,12 @@ empty one is allowed and caught by the field's own validation. A bare `$NAME` is
 
 ## Decision (per request, logged)
 
-| Field                     | Notes                                                           |
-| ------------------------- | --------------------------------------------------------------- |
-| `msg`                     | `allowed` or `denied`                                           |
-| `status`, `reason`        | HTTP status and a short reason (deny only); never token content |
-| `route`                   | route name from the URL                                         |
-| `method`, `host`, `uri`   | forwarded values; `uri` without query string or fragment        |
-| `client_ip`               | first `X-Forwarded-For` value (informational; Traefik sets it)  |
-| `sub`, `client_id`, `jti` | only after the signature verified                               |
+| Field                     | Notes                                                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `msg`                     | `allowed` or `denied`                                                                                               |
+| `status`, `reason`        | HTTP status and a short reason (deny only); never token content                                                     |
+| `route`                   | route name from the URL                                                                                             |
+| `method`, `host`, `uri`   | forwarded values; `uri` without query string or fragment                                                            |
+| `client_ip`               | first `X-Forwarded-For` value (informational; Traefik sets it)                                                      |
+| `sub`, `client_id`, `jti` | only after the signature verified                                                                                   |
+| `reason` (deny)           | fixed text naming the failed check, never token content; fetch errors name the URL, which has no query or user info |

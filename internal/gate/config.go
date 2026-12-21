@@ -211,7 +211,7 @@ func (c *Config) validate(getenv func(string) string) error {
 
 func checkURL(field, raw string, allowHTTP bool) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
 		return fmt.Errorf("%s must be an absolute URL without credentials, query or fragment", field)
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !allowHTTP) {
@@ -229,6 +229,10 @@ func checkResource(raw string) error {
 	}
 	u, _ := url.Parse(raw)
 	switch {
+	case !strings.HasPrefix(raw, "https://"):
+		return errors.New("resource must start with lowercase https://")
+	case strings.HasSuffix(u.Hostname(), "."):
+		return errors.New("resource host must not end with a dot")
 	case strings.HasSuffix(raw, "/"):
 		return errors.New("resource must not end with a slash")
 	case u.Port() != "":

@@ -43,9 +43,15 @@ func (g *Gate) currentKeys() *keySet {
 	return ks
 }
 
+// refreshInterval is 15 minutes, or half of jwks_max_staleness when that is
+// sooner, so healthy refreshes always land before the keys go stale.
+func (g *Gate) refreshInterval() time.Duration {
+	return min(jwksRefresh, time.Duration(*g.cfg.JWKSMaxStaleness)/2)
+}
+
 // Run loads the keys, retrying with backoff until the first success, then
-// refreshes them every 15 minutes until ctx ends. A failed refresh keeps the
-// last good keys until they are too stale.
+// refreshes them every refreshInterval until ctx ends. A failed refresh keeps
+// the last good keys until they are too stale.
 func (g *Gate) Run(ctx context.Context) error {
 	wait := time.Second
 	for {
@@ -62,7 +68,7 @@ func (g *Gate) Run(ctx context.Context) error {
 		}
 		wait = min(wait*2, startupRetryMax)
 	}
-	ticker := time.NewTicker(jwksRefresh)
+	ticker := time.NewTicker(g.refreshInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -201,11 +207,13 @@ func (g *Gate) usableKey(m jwkset.JWKMarshal) (jwkset.JWK, error) {
 		return jwkset.JWK{}, errors.New("no kid")
 	case m.USE != "" && m.USE != jwkset.UseSig:
 		return jwkset.JWK{}, fmt.Errorf("use %q", m.USE)
-	case len(m.KEYOPS) > 0 && !slices.Contains(m.KEYOPS, jwkset.KeyOpsVerify):
+	// Present but empty key_ops permits nothing, so presence is what counts.
+	case m.KEYOPS != nil && !slices.Contains(m.KEYOPS, jwkset.KeyOpsVerify):
 		return jwkset.JWK{}, errors.New("key_ops without verify")
 	case m.X5U != "":
 		return jwkset.JWK{}, errors.New("x5u is not supported")
-	case m.D != "" || m.K != "":
+	case m.D != "" || m.P != "" || m.Q != "" || m.DP != "" || m.DQ != "" || m.QI != "" || len(m.OTH) > 0 ||
+		m.K != "" || m.PRIV != "":
 		return jwkset.JWK{}, errors.New("private or symmetric key material")
 	case !slices.Contains(g.cfg.Algorithms, alg):
 		return jwkset.JWK{}, fmt.Errorf("alg %q is not allowed", alg)
@@ -235,28 +243,49 @@ func (g *Gate) usableKey(m jwkset.JWKMarshal) (jwkset.JWK, error) {
 }
 
 // keyFor resolves the verification key of a token. An unknown kid triggers
-// one key set refresh per minute; requests that arrive during a refresh wait
-// for it instead of starting their own, so a flood of random kids costs at
-// most one fetch a minute.
+// refreshForUnknownKID, then one more lookup in the newest keys.
 func (g *Gate) keyFor(ks *keySet) jwt.Keyfunc {
 	return func(t *jwt.Token) (any, error) {
 		key, err := ks.kf.Keyfunc(t)
 		if err == nil || !errors.Is(err, jwkset.ErrKeyNotFound) {
 			return key, err
 		}
-		if g.unknownKID.Allow() {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*httpTimeout)
-			defer cancel()
-			if lerr := g.loadKeys(ctx); lerr != nil {
-				g.log.Warn("refreshing signing keys for an unknown kid failed", "error", lerr)
-			}
-		} else {
-			g.refreshMu.Lock()
-			g.refreshMu.Unlock() //nolint:staticcheck // SA2001: waits for a refresh in progress.
-		}
+		g.refreshForUnknownKID()
 		if fresh := g.currentKeys(); fresh != nil && fresh != ks {
 			return fresh.kf.Keyfunc(t)
 		}
 		return nil, err
+	}
+}
+
+// refreshForUnknownKID refreshes the key set at most once a minute. The
+// limiter decision and the in-flight registration happen under one lock, so
+// each caller either starts the refresh, waits for the one in flight, or,
+// when rate limited with nothing in flight, goes on with the current keys. A
+// flood of random kids therefore costs at most one fetch a minute.
+func (g *Gate) refreshForUnknownKID() {
+	g.kidMu.Lock()
+	if done := g.kidDone; done != nil {
+		g.kidMu.Unlock()
+		<-done
+		return
+	}
+	if !g.unknownKID.Allow() {
+		g.kidMu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	g.kidDone = done
+	g.kidMu.Unlock()
+	defer func() {
+		g.kidMu.Lock()
+		g.kidDone = nil
+		g.kidMu.Unlock()
+		close(done)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*httpTimeout)
+	defer cancel()
+	if err := g.loadKeys(ctx); err != nil {
+		g.log.Warn("refreshing signing keys for an unknown kid failed", "error", err)
 	}
 }
