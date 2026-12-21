@@ -111,8 +111,14 @@ hides the exposure.
 
 ## Development Workflow and Quality Gates
 
-1. Open or link an issue; for features, run the Spec Kit flow and resolve
-    every clarification before planning.
+1. Open or link an issue. For features, run the Spec Kit skills one by one:
+    `/speckit-specify`, then `/speckit-clarify` until no question is open,
+    then `/speckit-plan`, `/speckit-tasks` and `/speckit-implement`. The
+    bundled `.specify/workflows/speckit` workflow goes from spec review
+    straight to planning, so it is not used here. Run `/speckit-specify`
+    only for a new feature: it starts from the template and would replace
+    an existing `spec.md`. Change an existing spec by editing it or with
+    `/speckit-clarify`.
 2. Implement against the tasks, tests first for security checks.
 3. Run `mise exec -- lefthook run pre-commit` (formatters, linters,
     gitleaks, trivy, zizmor, checkov, golangci-lint, `go test -race`).
