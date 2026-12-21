@@ -21,7 +21,33 @@ jwt-gate check-config -config config/jwt-gate.json
 Run the image read-only with the config mounted at `/config/jwt-gate.json`, `DOMAINNAME` set, and
 the upstream tokens as Docker secrets at the paths in the config. Wait for `/readyz`.
 
-## 3. Checks
+## 3. Traefik
+
+The gate only acts once Traefik calls it. Per protected route, add a ForwardAuth middleware on the
+API's router, and a separate router without it for the metadata path:
+
+```yaml
+http:
+  middlewares:
+    victoria-metrics-jwt:
+      forwardAuth:
+        address: http://jwt-gate:8080/verify/victoria-metrics
+        authResponseHeaders:
+          - Authorization
+  routers:
+    victoria-metrics-mcp:
+      rule: Host(`victoria-metrics.${DOMAINNAME}`) && PathPrefix(`/mcp`)
+      middlewares: [victoria-metrics-jwt]
+      service: victoria-metrics-mcp
+    victoria-metrics-mcp-metadata:
+      rule: Host(`victoria-metrics.${DOMAINNAME}`) && Path(`/.well-known/oauth-protected-resource/mcp`) && Method(`GET`)
+      service: jwt-gate
+```
+
+`authResponseHeaders: [Authorization]` makes Traefik replace the client's token with the upstream
+token. Repeat both for `victoria-logs`.
+
+## 4. Checks
 
 ```sh
 curl -si https://victoria-metrics.${DOMAINNAME}/mcp | grep -i www-authenticate
@@ -35,7 +61,7 @@ and a metadata document naming the Pocket ID issuer.
 Then add `https://victoria-metrics.${DOMAINNAME}/mcp` as an MCP server in the Copilot app, sign in
 with Pocket ID and list tools. A metrics token sent to the logs host must get a 401.
 
-## 4. Local tests
+## 5. Local tests
 
 ```sh
 mise exec -- go test -race -cover ./...

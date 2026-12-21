@@ -27,13 +27,15 @@ Phase 0 output for [plan.md](./plan.md). Each entry: decision, rationale, altern
   (space-delimited), `scp` (list), `jti`, `iat`, `exp`; no `nbf`. JWKS at
   `<issuer>/.well-known/jwks.json` through discovery, each key with `alg` and `use: sig`. RS256 by
   default.
-- **Consequences**: require `typ`, `kid`, `iat`, `sub` and `client_id`; treat `aud` as a list;
+- **Consequences**: require `typ`, `kid`, `iat`, `sub`, `client_id` and `jti` (all REQUIRED by
+  RFC 9068 section 2.2); treat `aud` as a list;
   read `scope` only, because two scope sources could disagree.
 
 ## R3. Key set lifecycle
 
 - **Decision**: discovery (exact issuer match) unless `jwks_url` is set; first load with retry and
-  backoff up to a minute; refresh every 15 minutes; unknown `kid` refresh at most once a minute;
+  backoff up to a minute; refresh every 15 minutes, or at half of `jwks_max_staleness` when that
+  is sooner; unknown `kid` refresh at most once a minute;
   keep the last good set on failure; not ready when the last success is older than
   `jwks_max_staleness` (default 1 hour, at least the refresh interval); 10 second timeout; 1 MiB
   limit; no redirects.
