@@ -64,6 +64,8 @@ func TestConfigThreats(t *testing.T) {
 		{"T44_unset_upstream_env", cfgWith("", `"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "NOPE"`), "NOPE is not set"},
 		{"T44_hmac_algorithm", cfgWith(`"algorithms": ["HS256"]`, ""), "not allowed"},
 		{"T44_none_algorithm", cfgWith(`"algorithms": ["none"]`, ""), "not allowed"},
+		{"T44_bad_duration", cfgWith(`"leeway": "30 seconds"`, ""), "must be a duration"},
+		{"T44_duration_from_unset_variable", cfgWith(`"leeway": "${UNSET}"`, ""), "UNSET is not set"},
 		{"T44_leeway_too_long", cfgWith(`"leeway": "1h"`, ""), "leeway"},
 		{"T44_lifetime_too_short", cfgWith(`"max_token_lifetime": "30s"`, ""), "max_token_lifetime"},
 		{"T44_lifetime_too_long", cfgWith(`"max_token_lifetime": "25h"`, ""), "max_token_lifetime"},
@@ -126,6 +128,17 @@ func TestParseConfigExpandsEnvironment(t *testing.T) {
 	if strings.Join(cfg.Algorithms, ",") != "RS256" || *cfg.Leeway != Duration(30*time.Second) ||
 		*cfg.MaxTokenLifetime != Duration(time.Hour) || *cfg.JWKSMaxStaleness != Duration(time.Hour) {
 		t.Fatalf("defaults %v %v %v %v", cfg.Algorithms, *cfg.Leeway, *cfg.MaxTokenLifetime, *cfg.JWKSMaxStaleness)
+	}
+}
+
+func TestParseConfigDurationsFromVariables(t *testing.T) {
+	env := map[string]string{"UP": upstreamToken, "LEEWAY": "10s", "LIFETIME": "10m", "STALE": "2h"}
+	cfg, err := ParseConfig([]byte(cfgWith(`"leeway": "${LEEWAY}", "max_token_lifetime": "${LIFETIME}", "jwks_max_staleness": "${STALE}"`, "")), lookupFrom(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *cfg.Leeway != Duration(10*time.Second) || *cfg.MaxTokenLifetime != Duration(10*time.Minute) || *cfg.JWKSMaxStaleness != Duration(2*time.Hour) {
+		t.Fatalf("durations %v %v %v", *cfg.Leeway, *cfg.MaxTokenLifetime, *cfg.JWKSMaxStaleness)
 	}
 }
 

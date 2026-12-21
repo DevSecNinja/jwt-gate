@@ -38,18 +38,24 @@ generated RSA and ECDSA keys. `golangci-lint` v2.16.0 with the security linters 
 
 _GATE: Must pass before Phase 0 research. Re-checked after Phase 1 design._
 
-| Principle                            | Check                                                                                                        | Status |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------ | ------ |
-| I. Security First and Fail Closed    | Deny by default on route, forwarded headers, token and readiness; config errors exit; token only on 200      | Pass   |
-| II. Hardened, Pinned Supply Chain    | DHI static by digest, actions by SHA, tools in `.mise.toml`, Trivy gate, SBOM and provenance, fixed tags     | Pass   |
-| III. No Secrets in Logs or Artifacts | Metadata-only logs, query stripped, config errors name sources; upstream tokens from env or files (see note) | Pass   |
-| IV. Tests Before Merge               | [threat-model.md](./threat-model.md) T01 to T45, each with a named test; race, lint and hooks before commit  | Pass   |
-| V. Small, Spec-Driven Changes        | Spec Kit artifacts in this directory; delivery in four stacked PRs (see Delivery)                            | Pass   |
-| VI. Opsec in Everything Public       | `example.com`, `example.test` and `${DOMAINNAME}` only                                                       | Pass   |
+| Principle                            | Check                                                                                                                                                           | Status                     |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- |
+| I. Security First and Fail Closed    | Deny by default on route, forwarded headers, token and readiness; config errors exit; token only on 200; cached keys bounded by `jwks_max_staleness` (see note) | Pass with amendment (T022) |
+| II. Hardened, Pinned Supply Chain    | DHI static by digest, actions by SHA, tools in `.mise.toml`, Trivy gate, SBOM and provenance, fixed tags                                                        | Pass                       |
+| III. No Secrets in Logs or Artifacts | Metadata-only logs, query stripped, URLs without query or user info, config errors name sources; upstream tokens from env or files (see note)                   | Pass with amendment (T022) |
+| IV. Tests Before Merge               | [threat-model.md](./threat-model.md) T01 to T45, each with a named test; race, lint and hooks before commit                                                     | Pass                       |
+| V. Small, Spec-Driven Changes        | Spec Kit artifacts in this directory; delivery in four stacked PRs (see Delivery)                                                                               | Pass                       |
+| VI. Opsec in Everything Public       | `example.com`, `example.test` and `${DOMAINNAME}` only                                                                                                          | Pass                       |
+
+Note on I: the constitution says a check that cannot run because the issuer is unreachable
+denies. This design keeps the last good keys for a bounded time (`jwks_max_staleness`, default
+1 hour) when a refresh fails, then denies with 503. Without that bound every Pocket ID restart
+would lock out all clients for its duration. The PR that adds the staleness limit's last piece
+amends principle I (MINOR) to "keys not loaded or older than the staleness limit".
 
 Note on III: the constitution currently says upstream tokens come from the environment. Reading
-them from a file (Docker secret) keeps them out of `docker inspect`; the PR that adds files amends
-the constitution (MINOR) to say "from the environment or a file".
+them from a file (Docker secret) keeps them out of `docker inspect`; the same amendment says "from
+the environment or a file".
 
 Post-design re-check: unchanged.
 
@@ -97,13 +103,15 @@ files. At this size a single package keeps the request path readable; each file 
 - **Token validation**: (1) `jwt.Parser` with `WithValidMethods`, `WithIssuer`, `WithAudience`,
   `WithExpirationRequired`, `WithIssuedAt`, `WithLeeway` and `WithStrictDecoding`; (2) the keyfunc
   first checks the JOSE header (`typ`, `kid`, no `crit`/`jwk`/`jku`/`x5u`/`x5c`), then looks up
-  the key; (3) post-checks: `iat` present, `exp - iat <= max_token_lifetime`, `sub` and
-  `client_id`, `allowed_clients`; (4) scope from `scope`.
+  the key; (3) post-checks: `iat` present, `exp - iat <= max_token_lifetime`, `sub`, `client_id`
+  and `jti`, `allowed_clients`; (4) scope from `scope`.
 - **Key set**: an `atomic.Pointer` to an immutable snapshot (keyfunc over a jwkset memory store,
   plus its load time). The fetcher uses an HTTP client that refuses redirects, reads at most
-  1 MiB, and keeps only usable signing keys. A refresh loop runs every 15 minutes. An unknown
-  `kid` triggers one refresh per minute; concurrent callers wait for the refresh in progress
-  instead of starting their own.
+  1 MiB, and keeps only usable signing keys. A refresh loop runs every 15 minutes, or at half of
+  `jwks_max_staleness` when that is sooner, so keys never go stale between healthy refreshes. An
+  unknown `kid` triggers one refresh per minute; the limiter decision and the in-flight refresh
+  are registered together, and concurrent callers wait for that refresh instead of starting their
+  own.
 - **Forwarded headers**: `X-Forwarded-Host` and `X-Forwarded-Proto` are checked only when present
   (tests and direct calls omit them); Traefik always sends them.
 - **Errors and logging**: `log/slog` JSON on stdout. Library error strings appear only in the

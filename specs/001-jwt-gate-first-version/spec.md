@@ -44,7 +44,7 @@ the first implementation (#2) against an independent clean-room build.
 
 - Q: Which token profile is accepted?
   → A: RFC 9068 JWT access tokens only: `typ` `at+jwt` (or `application/at+jwt`), a non-empty
-  `kid`, and `iss`, `aud`, `exp`, `iat`, `sub` and `client_id` present. Headers that ask the
+  `kid`, and `iss`, `aud`, `exp`, `iat`, `sub`, `client_id` and `jti` present. Headers that ask the
   verifier to fetch or trust embedded keys (`jwk`, `jku`, `x5u`, `x5c`) or that carry `crit` are
   refused. The required scope is read from the `scope` claim (space-delimited), not `scp`.
 
@@ -202,8 +202,9 @@ Token validation
 - **FR-007**: The gate MUST require `exp` (not passed), `iat` (present, not in the future) and,
   when present, `nbf` (not in the future), each with the configured leeway, and MUST reject tokens
   whose `exp - iat` exceeds `max_token_lifetime`.
-- **FR-008**: The gate MUST require non-empty string `sub` and `client_id` claims, and MUST deny
-  when the route lists `allowed_clients` and the token's `client_id` is not on the list.
+- **FR-008**: The gate MUST require non-empty string `sub`, `client_id` and `jti` claims (RFC 9068
+  section 2.2), and MUST deny when the route lists `allowed_clients` and the token's `client_id` is
+  not on the list. `jti` is required but not tracked: there is no replay cache.
 - **FR-009**: The gate MUST require the route's scope as a whole space-delimited value of the
   `scope` claim; a missing scope yields 403 `insufficient_scope`, a `scope` claim that is not a
   string yields 401 `invalid_token`.
@@ -211,7 +212,8 @@ Token validation
 Keys and readiness
 
 - **FR-010**: The gate MUST load the key set before it is ready, find it through OpenID discovery
-  (with an exact issuer match) unless `jwks_url` is set, refresh it every 15 minutes, refresh at
+  (with an exact issuer match) unless `jwks_url` is set, refresh it every 15 minutes or at half
+  of `jwks_max_staleness` when that is sooner, refresh at
   most once a minute when an unknown `kid` arrives, keep the last good set when a refresh fails,
   and become not ready when the set is older than `jwks_max_staleness`.
 - **FR-011**: Discovery and key set fetches MUST NOT follow redirects, MUST be bounded by a timeout
@@ -243,7 +245,9 @@ Configuration, logging and hardening
   only `${VAR}` references in string values after decoding (failing on unset variables), validate
   everything at startup and exit non-zero on any error.
 - **FR-017**: The gate MUST log one structured line per decision and MUST NOT log tokens, upstream
-  tokens, query strings or key material.
+  tokens, query strings or key material. Issuer and key set URLs cannot carry a query string or
+  user info (FR-016), so fetch errors that name the URL are safe to log; token validation errors
+  name the failed check, never token content.
 - **FR-018**: The server MUST set header, read, write and idle timeouts and a header size limit,
   shut down gracefully on SIGTERM, and run as a non-root user on a read-only root filesystem.
 
@@ -267,7 +271,8 @@ Configuration, logging and hardening
   reach the logs server and vice versa.
 - **SC-003**: No test log capture contains a token, an upstream token or a query string.
 - **SC-004**: A decision with a cached key takes under 5 ms at the 99th percentile on the home lab
-  host.
+  host. A Go benchmark bounds the per-decision cost before release; the p99 on the host is
+  measured after rollout.
 - **SC-005**: The published image has no known fixable HIGH or CRITICAL vulnerability at build
   time and carries SBOM and provenance attestations.
 

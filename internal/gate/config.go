@@ -26,13 +26,18 @@ type Config struct {
 	Algorithms []string `json:"algorithms,omitempty"`
 	// Leeway is the allowed clock skew for exp, nbf and iat. Default 30s; an
 	// explicit "0s" means no tolerance.
-	Leeway *Duration `json:"leeway,omitempty"`
+	Leeway *Duration `json:"-"`
 	// MaxTokenLifetime caps exp - iat, so a long-lived token cannot widen the
 	// replay window. Default 1h.
-	MaxTokenLifetime *Duration `json:"max_token_lifetime,omitempty"`
+	MaxTokenLifetime *Duration `json:"-"`
 	// JWKSMaxStaleness is how long the last good key set stays in use when
 	// refreshes fail. After that the gate is not ready. Default 1h.
-	JWKSMaxStaleness *Duration `json:"jwks_max_staleness,omitempty"`
+	JWKSMaxStaleness *Duration `json:"-"`
+	// The duration fields are read as strings and parsed after ${VAR}
+	// expansion, so a duration can come from a variable.
+	LeewayRaw           string `json:"leeway,omitempty"`
+	MaxTokenLifetimeRaw string `json:"max_token_lifetime,omitempty"`
+	JWKSMaxStalenessRaw string `json:"jwks_max_staleness,omitempty"`
 	// AllowHTTPIssuer permits a plain-HTTP issuer and JWKS URL. Tests only.
 	AllowHTTPIssuer bool `json:"allow_http_issuer,omitempty"`
 	// Routes maps a route name, used in /verify/<name>, to its rules.
@@ -64,18 +69,19 @@ type Route struct {
 // Duration is a time.Duration that reads Go duration strings from JSON.
 type Duration time.Duration
 
-// UnmarshalJSON parses a string such as "30s".
-func (d *Duration) UnmarshalJSON(b []byte) error {
-	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
-		return fmt.Errorf("duration must be a string such as \"30s\": %w", err)
+// parseDuration parses a Go duration string; an empty string keeps the
+// default.
+func parseDuration(field, raw string, def time.Duration) (*Duration, error) {
+	d := Duration(def)
+	if raw == "" {
+		return &d, nil
 	}
-	v, err := time.ParseDuration(s)
+	v, err := time.ParseDuration(raw)
 	if err != nil {
-		return err
+		return &d, fmt.Errorf("%s must be a duration such as \"30s\": %w", field, err)
 	}
-	*d = Duration(v)
-	return nil
+	d = Duration(v)
+	return &d, nil
 }
 
 const (
@@ -148,6 +154,9 @@ func (c *Config) expand(lookup func(string) (string, bool)) error {
 	}
 	ex("issuer", &c.Issuer)
 	ex("jwks_url", &c.JWKSURL)
+	ex("leeway", &c.LeewayRaw)
+	ex("max_token_lifetime", &c.MaxTokenLifetimeRaw)
+	ex("jwks_max_staleness", &c.JWKSMaxStalenessRaw)
 	for i := range c.Algorithms {
 		ex("algorithms", &c.Algorithms[i])
 	}
@@ -209,23 +218,25 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 			errs = append(errs, fmt.Errorf("algorithm %q is not allowed", alg))
 		}
 	}
-	if c.Leeway == nil {
-		d := Duration(defaultLeeway)
-		c.Leeway = &d
+	for _, f := range []struct {
+		name string
+		raw  string
+		def  time.Duration
+		dst  **Duration
+	}{
+		{"leeway", c.LeewayRaw, defaultLeeway, &c.Leeway},
+		{"max_token_lifetime", c.MaxTokenLifetimeRaw, defaultMaxLifetime, &c.MaxTokenLifetime},
+		{"jwks_max_staleness", c.JWKSMaxStalenessRaw, defaultMaxStaleness, &c.JWKSMaxStaleness},
+	} {
+		d, err := parseDuration(f.name, f.raw, f.def)
+		errs = append(errs, err)
+		*f.dst = d
 	}
 	if *c.Leeway < 0 || time.Duration(*c.Leeway) > maxLeeway {
 		errs = append(errs, fmt.Errorf("leeway must be between 0 and %s", maxLeeway))
 	}
-	if c.MaxTokenLifetime == nil {
-		d := Duration(defaultMaxLifetime)
-		c.MaxTokenLifetime = &d
-	}
 	if l := time.Duration(*c.MaxTokenLifetime); l < minMaxLifetime || l > maxMaxLifetime {
 		errs = append(errs, fmt.Errorf("max_token_lifetime must be between %s and %s", minMaxLifetime, maxMaxLifetime))
-	}
-	if c.JWKSMaxStaleness == nil {
-		d := Duration(defaultMaxStaleness)
-		c.JWKSMaxStaleness = &d
 	}
 	if l := time.Duration(*c.JWKSMaxStaleness); l < jwksRefresh || l > maxMaxStaleness {
 		errs = append(errs, fmt.Errorf("jwks_max_staleness must be between %s and %s", jwksRefresh, maxMaxStaleness))
@@ -336,7 +347,7 @@ func validUpstreamToken(s string) bool {
 
 func checkURL(field, raw string, allowHTTP bool) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
 		return fmt.Errorf("%s must be an absolute URL without credentials, query or fragment", field)
 	}
 	if u.Scheme != "https" && (u.Scheme != "http" || !allowHTTP) {
@@ -354,6 +365,10 @@ func checkResource(raw string) error {
 	}
 	u, _ := url.Parse(raw)
 	switch {
+	case !strings.HasPrefix(raw, "https://"):
+		return errors.New("resource must start with lowercase https://")
+	case strings.HasSuffix(u.Hostname(), "."):
+		return errors.New("resource host must not end with a dot")
 	case strings.HasSuffix(raw, "/"):
 		return errors.New("resource must not end with a slash")
 	case u.Port() != "":

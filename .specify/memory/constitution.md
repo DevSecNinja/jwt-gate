@@ -1,7 +1,9 @@
 <!--
 Sync Impact Report
-Version change: 1.0.0 -> 1.1.0 (MINOR): principle III now allows upstream
-tokens from a file and requires one on every route (no token passthrough).
+Version change: 1.0.0 -> 1.1.0 (MINOR): principle I bounds how long cached
+keys are trusted when the issuer is unreachable (jwks_max_staleness) instead
+of denying at once; principle III allows upstream tokens from a file and
+requires one on every route (no token passthrough).
 Templates checked: no edits needed. Follow-up TODOs: none.
 
 Previous report:
@@ -32,7 +34,9 @@ stricter rule wins.
 - Every request is denied unless every check passes: signature against the
     issuer's keys, exact issuer, audience, expiry, not-before, issued-at and
     the route's required scope. A check that cannot run (keys not loaded,
-    issuer unreachable, configuration invalid) denies or refuses to start.
+    keys older than the configured staleness limit, configuration invalid)
+    denies or refuses to start. While the issuer is unreachable, the last
+    good keys stay in use only up to that limit.
 - There is no fallback credential, no bypass flag and no "permissive" mode.
     Only asymmetric signing algorithms from an explicit allowlist are
     accepted; `none` and HMAC are never configurable.

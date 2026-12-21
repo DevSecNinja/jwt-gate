@@ -52,3 +52,16 @@ func TestThreatModelCoverage(t *testing.T) {
 		}
 	}
 }
+
+// BenchmarkVerify measures one allowed decision with a cached key (SC-004).
+func BenchmarkVerify(b *testing.B) {
+	is := newIssuer(b)
+	g := newGate(b, is)
+	h := bearer(is.token(b, "k1", nil))
+	b.ReportAllocs()
+	for b.Loop() {
+		if rec := do(g, "/verify/metrics", h); rec.Code != 200 {
+			b.Fatalf("status %d", rec.Code)
+		}
+	}
+}

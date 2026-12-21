@@ -34,7 +34,8 @@ sequenceDiagram
 
 - **Signature:** keys come from the issuer's JWKS, found through
   `<issuer>/.well-known/openid-configuration` (or `jwks_url`). The keys are
-  refreshed every 15 minutes, and a token with an unknown key ID triggers
+  refreshed every 15 minutes (or at half of `jwks_max_staleness` when that is
+  sooner), and a token with an unknown key ID triggers
   one refetch, at most once a minute; requests that arrive meanwhile wait
   for it. Redirects are never followed and responses are capped at 1 MiB.
   Only signing keys with a `kid`, an allowed `alg` and a matching key type
@@ -172,6 +173,7 @@ gh attestation verify oci://ghcr.io/devsecninja/jwt-gate@sha256:<digest> --owner
 mise exec -- go test -race ./...
 mise exec -- golangci-lint run
 mise exec -- go test -run 'Threats/T[0-9]+' -v ./...   # threat-model tests
+mise exec -- go test -run '^$' -bench Verify ./internal/gate/   # one decision with a cached key
 ```
 
 The specification, plan and threat model are in
