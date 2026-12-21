@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -20,8 +21,9 @@ type Config struct {
 	JWKSURL string `json:"jwks_url,omitempty"`
 	// Algorithms is the allowlist of signing algorithms. Default RS256.
 	Algorithms []string `json:"algorithms,omitempty"`
-	// Leeway is the allowed clock skew for exp, nbf and iat. Default 30s.
-	Leeway Duration `json:"leeway,omitempty"`
+	// Leeway is the allowed clock skew for exp, nbf and iat. Default 30s; an
+	// explicit "0s" means no tolerance.
+	Leeway *Duration `json:"leeway,omitempty"`
 	// AllowHTTPIssuer permits a plain-HTTP issuer and JWKS URL. Tests only.
 	AllowHTTPIssuer bool `json:"allow_http_issuer,omitempty"`
 	// Routes maps a route name, used in /verify/<name>, to its rules.
@@ -124,10 +126,11 @@ func (c *Config) validate(getenv func(string) string) error {
 			errs = append(errs, fmt.Errorf("algorithm %q is not allowed", alg))
 		}
 	}
-	if c.Leeway == 0 {
-		c.Leeway = Duration(defaultLeeway)
+	if c.Leeway == nil {
+		d := Duration(defaultLeeway)
+		c.Leeway = &d
 	}
-	if c.Leeway < 0 || time.Duration(c.Leeway) > maxLeeway {
+	if *c.Leeway < 0 || time.Duration(*c.Leeway) > maxLeeway {
 		errs = append(errs, fmt.Errorf("leeway must be between 0 and %s", maxLeeway))
 	}
 	if len(c.Routes) == 0 {
@@ -174,12 +177,23 @@ func checkURL(field, raw string, allowHTTP bool) error {
 	return nil
 }
 
+// checkResource accepts only the canonical form that the metadata lookup can
+// rebuild from a request: lowercase host, no explicit port, no escaped path
+// characters, no trailing slash.
 func checkResource(raw string) error {
 	if err := checkURL("resource", raw, false); err != nil {
 		return err
 	}
-	if strings.HasSuffix(raw, "/") {
+	u, _ := url.Parse(raw)
+	switch {
+	case strings.HasSuffix(raw, "/"):
 		return errors.New("resource must not end with a slash")
+	case u.Port() != "":
+		return errors.New("resource must not have an explicit port")
+	case u.Host != strings.ToLower(u.Host):
+		return errors.New("resource host must be lowercase")
+	case u.RawPath != "" || strings.Contains(u.Path, "//") || path.Clean("/"+u.Path) != "/"+strings.TrimPrefix(u.Path, "/"):
+		return errors.New("resource path must be clean and unescaped")
 	}
 	return nil
 }

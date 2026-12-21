@@ -84,10 +84,18 @@ func (g *Gate) Run(ctx context.Context) error {
 	}
 }
 
-func (g *Gate) loadKeys(ctx context.Context) error {
+// loadKeys makes one attempt. Its refresh goroutines run on a child context
+// that is cancelled when the attempt fails, so failed retries leave nothing
+// behind.
+func (g *Gate) loadKeys(ctx context.Context) (err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer func() {
+		if err != nil {
+			cancel()
+		}
+	}()
 	jwksURL := g.cfg.JWKSURL
 	if jwksURL == "" {
-		var err error
 		if jwksURL, err = g.discover(ctx); err != nil {
 			return err
 		}
@@ -106,10 +114,12 @@ func (g *Gate) loadKeys(ctx context.Context) error {
 	}
 	// A token signed with a new key ID triggers one refetch, at most once a
 	// minute, so a key rotation does not wait for the periodic refresh.
+	// RateLimitWaitMax bounds the limiter wait and that refetch together, so
+	// it covers the HTTP timeout.
 	store, err := jwkset.NewHTTPClient(jwkset.HTTPClientOptions{
 		HTTPURLs:          map[string]jwkset.Storage{jwksURL: storage},
 		RefreshUnknownKID: rate.NewLimiter(rate.Every(unknownKIDRefresh), 1),
-		RateLimitWaitMax:  time.Second,
+		RateLimitWaitMax:  httpTimeout + time.Second,
 	})
 	if err != nil {
 		return fmt.Errorf("jwks client: %w", err)
@@ -125,7 +135,7 @@ func (g *Gate) loadKeys(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("keyfunc: %w", err)
 	}
-	var s jwkset.Storage = store
+	s := store
 	g.store.Store(&s)
 	g.keys.Store(&kf)
 	return nil
@@ -141,7 +151,7 @@ func (g *Gate) discover(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("discovery: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("discovery %s: status %d", endpoint, resp.StatusCode)
 	}
@@ -209,7 +219,7 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		jwt.WithAudience(route.Resource),
 		jwt.WithExpirationRequired(),
 		jwt.WithIssuedAt(),
-		jwt.WithLeeway(time.Duration(g.cfg.Leeway)),
+		jwt.WithLeeway(time.Duration(*g.cfg.Leeway)),
 	)
 	if _, err := parser.ParseWithClaims(raw, claims, (*kf).Keyfunc); err != nil {
 		// Claims of a token that failed verification are not trusted or logged.
@@ -290,7 +300,9 @@ func hasScope(claims jwt.MapClaims, want string) bool {
 // header and the path after the well-known prefix, so one gate answers for
 // every host that Traefik routes here.
 func (g *Gate) metadata(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
+	// Resources are validated to a canonical form: lowercase host, no port,
+	// unescaped path. A request for any other form matches nothing.
+	host := strings.ToLower(r.Host)
 	if h, _, err := net.SplitHostPort(host); err == nil && strings.HasSuffix(host, ":443") {
 		host = h
 	}
@@ -322,7 +334,7 @@ func requestAttrs(r *http.Request, route string) []any {
 		"route", route,
 		"method", r.Header.Get("X-Forwarded-Method"),
 		"host", r.Header.Get("X-Forwarded-Host"),
-		"uri", r.Header.Get("X-Forwarded-Uri"),
+		"uri", withoutQuery(r.Header.Get("X-Forwarded-Uri")),
 		"client_ip", firstForwardedFor(r),
 	}
 }
@@ -330,6 +342,14 @@ func requestAttrs(r *http.Request, route string) []any {
 func firstForwardedFor(r *http.Request) string {
 	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
 	return strings.TrimSpace(first)
+}
+
+// withoutQuery drops the query string and fragment, which can carry
+// credentials such as access_token, before the URI is logged.
+func withoutQuery(uri string) string {
+	uri, _, _ = strings.Cut(uri, "#")
+	uri, _, _ = strings.Cut(uri, "?")
+	return uri
 }
 
 // claimAttrs logs identifying claims only; the token itself is never logged.

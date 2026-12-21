@@ -380,6 +380,10 @@ func TestParseConfigRejects(t *testing.T) {
 		"unknown field":    `{"issuer": "https://id.example.test", "typo": 1, "routes": {` + route + `}}`,
 		"http resource":    `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "http://a.example.test/mcp", "scope": "x"}}}`,
 		"trailing slash":   `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp/", "scope": "x"}}}`,
+		"explicit port":    `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test:443/mcp", "scope": "x"}}}`,
+		"escaped path":     `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp%2Frpc", "scope": "x"}}}`,
+		"dot segment":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/x/../mcp", "scope": "x"}}}`,
+		"uppercase host":   `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://A.example.test/mcp", "scope": "x"}}}`,
 		"two scopes":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "a b"}}}`,
 		"bad route name":   `{"issuer": "https://id.example.test", "routes": {"R/x": {"resource": "https://a.example.test/mcp", "scope": "x"}}}`,
 		"missing upstream": `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "MISSING"}}}`,
@@ -411,7 +415,53 @@ func TestParseConfigExpandsEnvironment(t *testing.T) {
 	if cfg.Issuer != "https://id.example.test" || cfg.Routes["r"].Resource != "https://a.example.test/mcp" {
 		t.Fatalf("%+v", cfg)
 	}
-	if strings.Join(cfg.Algorithms, ",") != "RS256" || cfg.Leeway != Duration(30*time.Second) {
-		t.Fatalf("defaults %v %v", cfg.Algorithms, cfg.Leeway)
+	if strings.Join(cfg.Algorithms, ",") != "RS256" || *cfg.Leeway != Duration(30*time.Second) {
+		t.Fatalf("defaults %v %v", cfg.Algorithms, *cfg.Leeway)
 	}
+}
+
+func TestParseConfigKeepsZeroLeeway(t *testing.T) {
+	raw := `{"issuer": "https://id.example.test", "leeway": "0s", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x"}}}`
+	cfg, err := ParseConfig([]byte(raw), func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *cfg.Leeway != 0 {
+		t.Fatalf("leeway %v", *cfg.Leeway)
+	}
+}
+
+func TestDecisionLogOmitsQueryAndTokens(t *testing.T) {
+	is := newIssuer(t)
+	var buf strings.Builder
+	g := New(testConfig(t, is.srv.URL), slog.New(slog.NewJSONHandler(&syncWriter{w: &buf}, nil)), is.srv.Client())
+	if err := g.loadKeys(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tok := is.token(t, "k1", nil)
+	h := bearer(tok)
+	h.Set("X-Forwarded-Uri", "/mcp?access_token=secret-in-query#frag")
+	if rec := do(g, http.MethodGet, "/verify/metrics", h); rec.Code != http.StatusOK {
+		t.Fatalf("status %d", rec.Code)
+	}
+	logged := buf.String()
+	for _, leak := range []string{"secret-in-query", tok, upstreamToken} {
+		if strings.Contains(logged, leak) {
+			t.Fatalf("log contains %q: %s", leak, logged)
+		}
+	}
+	if !strings.Contains(logged, `"uri":"/mcp"`) || !strings.Contains(logged, `"sub":"user-1"`) {
+		t.Fatalf("log %s", logged)
+	}
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }

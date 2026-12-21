@@ -23,7 +23,7 @@ jobs:
       # renovate: datasource=github-releases depName=jdx/mise
       mise-version: "2026.12.5"
       # renovate: datasource=github-releases depName=golangci/golangci-lint
-      golangci-lint-version: "v2.12.2"
+      golangci-lint-version: "v2.16.0"
       lint-dprint: false
       lint-yamllint: false
       lint-shellcheck: false

@@ -74,8 +74,8 @@ rejected, and the server refuses to start on any invalid value.
 | `issuer`                        | yes      | Exact `iss` value and discovery base, `https` only                            |
 | `jwks_url`                      | no       | JWKS URL instead of discovery                                                 |
 | `algorithms`                    | no       | Allowed signing algorithms; default `["RS256"]`                               |
-| `leeway`                        | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`            |
-| `routes.<name>.resource`        | yes      | Resource URL: required in `aud`, and the `resource` in the metadata           |
+| `leeway`                        | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none |
+| `routes.<name>.resource`        | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
 | `routes.<name>.scope`           | yes      | One scope the token must carry                                                |
 | `routes.<name>.resource_name`   | no       | Name in the metadata                                                          |
 | `routes.<name>.upstream_token_env` | no    | Environment variable with the upstream token (at least 32 characters). On success the gate returns it as `Authorization: Bearer <token>` |
@@ -108,8 +108,11 @@ http:
       service: jwt-gate
 ```
 
-When a route has no `upstream_token_env`, the gate returns no
-`Authorization` header and Traefik passes the client's token on.
+When a route has no `upstream_token_env`, the gate returns no `Authorization`
+header. Traefik removes every header listed in `authResponseHeaders` before it
+copies them from the auth response, so for such a route leave `Authorization`
+out of `authResponseHeaders` if the upstream should still receive the
+client's JWT.
 
 ## Running
 
