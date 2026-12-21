@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,8 +78,8 @@ func ecKeyJWK(t *testing.T, curve elliptic.Curve, fields map[string]any) (*ecdsa
 	return k, m
 }
 
-// TestKeySetThreats covers threat-model.md T10, T11, T26 and T42.
-func TestKeySetThreats(t *testing.T) {
+// TestKeyRefreshThreats covers threat-model.md T10 and T26.
+func TestKeyRefreshThreats(t *testing.T) {
 	t.Run("T10_unknown_kid_flood", func(t *testing.T) {
 		is := newIssuer(t)
 		g := newGate(t, is)
@@ -122,6 +123,78 @@ func TestKeySetThreats(t *testing.T) {
 		}
 	})
 
+	t.Run("T10_overlapping_periodic_refresh", func(t *testing.T) {
+		is := newIssuer(t)
+		g := newGate(t, is)
+		is.addKey(t, "k2")
+		tok := is.token(t, "k2", nil)
+		before := is.fetches.Load()
+		g.refreshSem <- struct{}{} // a periodic refresh is running
+		res := make(chan int, 1)
+		go func() { res <- do(g, "/verify/metrics", bearer(tok)).Code }()
+		time.Sleep(100 * time.Millisecond)
+		if err := g.load(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		<-g.refreshSem
+		if code := <-res; code != http.StatusOK {
+			t.Fatalf("status %d", code)
+		}
+		if n := is.fetches.Load() - before; n != 1 {
+			t.Fatalf("%d fetches, want 1: the unknown-kid refresh must reuse the periodic one", n)
+		}
+	})
+
+	t.Run("T10_foreground_wait_bounded", func(t *testing.T) {
+		key, keyJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "good"})
+		var slow atomic.Bool
+		srv := jwksServer(t, func(w http.ResponseWriter) {
+			if slow.Load() {
+				time.Sleep(2 * time.Second)
+			}
+			keysJSON(keyJWK)(w)
+		})
+		g := loadedGate(t, testConfig(t, srv.URL), srv.Client())
+		g.foregroundWait = 200 * time.Millisecond
+		slow.Store(true)
+		front := httptest.NewServer(g)
+		t.Cleanup(front.Close)
+		claims := jwt.MapClaims{"iss": srv.URL, "aud": metricsResource, "scope": "read:metrics", "sub": "u",
+			"client_id": "c", "jti": "j", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, front.URL+"/verify/metrics", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+sign(t, jwt.SigningMethodRS256, key, "unknown", nil, claims))
+		start := time.Now()
+		resp, err := front.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if d := time.Since(start); d > time.Second || resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("status %d after %s, want 401 within the foreground wait", resp.StatusCode, d)
+		}
+	})
+
+	t.Run("T26_keys_expire_during_failed_refresh", func(t *testing.T) {
+		is := newIssuer(t)
+		g := newGate(t, is)
+		tok := sign(t, jwt.SigningMethodRS256, is.key("k1"), "unknown", nil, is.claims(nil))
+		is.srv.Close()
+		var calls atomic.Int64
+		g.now = func() time.Time {
+			if calls.Add(1) > 1 {
+				return time.Now().Add(2 * time.Hour)
+			}
+			return time.Now()
+		}
+		rec := do(g, "/verify/metrics", bearer(tok))
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || rec.Header().Get("WWW-Authenticate") != "" {
+			t.Fatalf("status %d, headers %v", rec.Code, rec.Header())
+		}
+	})
+
 	t.Run("T26_refresh_before_stale", func(t *testing.T) {
 		for staleness, want := range map[time.Duration]time.Duration{15 * time.Minute: 450 * time.Second, time.Hour: 15 * time.Minute} {
 			g := New(testConfig(t, "https://id.example.test"), discard(), nil)
@@ -133,6 +206,10 @@ func TestKeySetThreats(t *testing.T) {
 		}
 	})
 
+}
+
+// TestKeySetThreats covers threat-model.md T11, T26 (stale keys) and T42.
+func TestKeySetThreats(t *testing.T) {
 	t.Run("T11_unusable_keys", func(t *testing.T) {
 		weak, weakJWK := rsaKeyJWK(t, 1024, map[string]any{"kid": "weak"})
 		enc, encJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "enc", "use": "enc"})

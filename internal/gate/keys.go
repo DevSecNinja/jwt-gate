@@ -22,6 +22,7 @@ const (
 	httpTimeout       = 10 * time.Second
 	jwksRefresh       = 15 * time.Minute
 	unknownKIDRefresh = time.Minute
+	foregroundWait    = 5 * time.Second
 	startupRetryMax   = time.Minute
 	maxFetchSize      = 1 << 20
 	minRSABits        = 2048
@@ -82,11 +83,33 @@ func (g *Gate) Run(ctx context.Context) error {
 	}
 }
 
-// loadKeys fetches, filters and installs the key set. Loads are serialised, so
-// callers waiting on refreshMu see the result of the load before them.
+var errKeysUnavailable = errors.New("signing keys not loaded or stale")
+
+// loadKeys fetches, filters and installs the key set.
 func (g *Gate) loadKeys(ctx context.Context) error {
-	g.refreshMu.Lock()
-	defer g.refreshMu.Unlock()
+	return g.refresh(ctx, nil)
+}
+
+// refresh loads the key set. Loads are serialised. When seen is set and
+// another load replaced that snapshot while this one waited, the newer keys
+// are kept and nothing is fetched, so an unknown-kid refresh that overlaps a
+// periodic one costs no second fetch.
+func (g *Gate) refresh(ctx context.Context, seen *keySet) error {
+	select {
+	case g.refreshSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-g.refreshSem }()
+	if seen != nil && g.keys.Load() != seen {
+		return nil
+	}
+	return g.load(ctx)
+}
+
+// load fetches, filters and installs the key set; the caller holds
+// refreshSem.
+func (g *Gate) load(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*httpTimeout)
 	defer cancel()
 	jwksURL := g.cfg.JWKSURL
@@ -250,8 +273,12 @@ func (g *Gate) keyFor(ks *keySet) jwt.Keyfunc {
 		if err == nil || !errors.Is(err, jwkset.ErrKeyNotFound) {
 			return key, err
 		}
-		g.refreshForUnknownKID()
-		if fresh := g.currentKeys(); fresh != nil && fresh != ks {
+		g.refreshForUnknownKID(ks)
+		fresh := g.currentKeys()
+		if fresh == nil {
+			return nil, errKeysUnavailable
+		}
+		if fresh != ks {
 			return fresh.kf.Keyfunc(t)
 		}
 		return nil, err
@@ -262,30 +289,39 @@ func (g *Gate) keyFor(ks *keySet) jwt.Keyfunc {
 // limiter decision and the in-flight registration happen under one lock, so
 // each caller either starts the refresh, waits for the one in flight, or,
 // when rate limited with nothing in flight, goes on with the current keys. A
-// flood of random kids therefore costs at most one fetch a minute.
-func (g *Gate) refreshForUnknownKID() {
+// flood of random kids therefore costs at most one fetch a minute. The
+// refresh runs in the background with its own timeout; callers wait for it
+// at most foregroundWait, so a slow issuer cannot push a response past the
+// server's write timeout.
+func (g *Gate) refreshForUnknownKID(seen *keySet) {
 	g.kidMu.Lock()
-	if done := g.kidDone; done != nil {
-		g.kidMu.Unlock()
-		<-done
-		return
+	done := g.kidDone
+	if done == nil {
+		if !g.unknownKID.Allow() {
+			g.kidMu.Unlock()
+			return
+		}
+		done = make(chan struct{})
+		g.kidDone = done
+		go func() {
+			defer func() {
+				g.kidMu.Lock()
+				g.kidDone = nil
+				g.kidMu.Unlock()
+				close(done)
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*httpTimeout)
+			defer cancel()
+			if err := g.refresh(ctx, seen); err != nil {
+				g.log.Warn("refreshing signing keys for an unknown kid failed", "error", err)
+			}
+		}()
 	}
-	if !g.unknownKID.Allow() {
-		g.kidMu.Unlock()
-		return
-	}
-	done := make(chan struct{})
-	g.kidDone = done
 	g.kidMu.Unlock()
-	defer func() {
-		g.kidMu.Lock()
-		g.kidDone = nil
-		g.kidMu.Unlock()
-		close(done)
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*httpTimeout)
-	defer cancel()
-	if err := g.loadKeys(ctx); err != nil {
-		g.log.Warn("refreshing signing keys for an unknown kid failed", "error", err)
+	timer := time.NewTimer(g.foregroundWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
