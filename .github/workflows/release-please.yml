@@ -1,0 +1,34 @@
+---
+# Opens or updates the release PR on every push to main, from the
+# Conventional Commits since the last release. Merging that PR creates the
+# `vX.Y.Z` tag and GitHub Release (onboarding Pattern A); the tag push makes
+# build.yml publish image tag `X.Y.Z`.
+#
+# Authenticates as the DevSecNinja Automation App: the reusable workflow reads
+# AUTOMATION_APP_ID and AUTOMATION_APP_PRIVATE_KEY from the `production`
+# environment and fails closed without them. See DevSecNinja/.github
+# docs/release-please-onboarding.md.
+name: Release Please
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    uses: DevSecNinja/.github/.github/workflows/release-please.yml@be4ad185104ac024876f6a1db398786a5511d435 # v6.1.0
+    permissions:
+      contents: write
+      pull-requests: write
+    # The App ID is read from the AUTOMATION_APP_ID variable; pass the key.
+    secrets:
+      AUTOMATION_APP_PRIVATE_KEY: ${{ secrets.AUTOMATION_APP_PRIVATE_KEY }}

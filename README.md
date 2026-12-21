@@ -148,7 +148,7 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v ./jwt-gate.json:/config/jwt-gate.json:ro \
     -v ./secrets/my_api_token:/run/secrets/my_api_token:ro \
     -e DOMAINNAME=example.com \
-    ghcr.io/devsecninja/jwt-gate:<YYYY.MM.DD>@sha256:<digest>
+    ghcr.io/devsecninja/jwt-gate:<X.Y.Z>@sha256:<digest>
 ```
 
 The image runs as `65532:65532` on a Docker Hardened static base and needs
@@ -158,10 +158,16 @@ no writable path.
 
 `.github/workflows/build.yml` runs the tests, builds the image, gates on
 Trivy (any fixable HIGH or CRITICAL finding fails the build) and publishes
-`ghcr.io/devsecninja/jwt-gate` with SBOM and provenance attestations. Each
-publish gets a `YYYY.MM.DD` tag that never moves, plus a commit tag and
-`latest`. This repository does not soak; consumers pin by digest and soak
-new tags. Verify an image with:
+`ghcr.io/devsecninja/jwt-gate` with SBOM and provenance attestations. A push
+to `main` publishes only a 12-character commit tag, which is not a release.
+
+Releases are semver and come from
+[release-please](https://github.com/googleapis/release-please): every push
+to `main` updates a release PR from the Conventional Commits since the last
+release, and merging it creates the `vX.Y.Z` git tag, the GitHub Release and
+the [changelog](CHANGELOG.md) entry. That tag publishes the image tag
+`X.Y.Z`, which never moves, and moves `latest`. This repository does not
+soak; consumers pin by digest and soak new tags. Verify an image with:
 
 ```sh
 gh attestation verify oci://ghcr.io/devsecninja/jwt-gate@sha256:<digest> --owner DevSecNinja

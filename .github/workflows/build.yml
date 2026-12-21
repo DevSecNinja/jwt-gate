@@ -6,16 +6,24 @@
 # and therefore holds no write token, no OIDC token and no registry push
 # credentials. It exports the image, with its SBOM and provenance attestations,
 # as an OCI archive. The publish job never executes repository code: it only
-# copies that archive to GHCR by digest, attests it, and moves `latest`.
+# copies that archive to GHCR by digest and attests it.
+#
+# Tags: a push to main publishes the 12-character commit tag only, which is not
+# a release. A `vX.Y.Z` git tag, which release-please creates when its release
+# PR merges (release-please.yml), publishes the semver release tag `X.Y.Z` and
+# moves `latest`. A release tag never moves.
 #
 # This repository does not soak: consumers such as DevSecNinja/truenas-apps
-# soak each published `YYYY.MM.DD` tag through DevSecNinja/image-release-ledger.
+# soak each published `X.Y.Z` tag through DevSecNinja/image-release-ledger.
 name: Build image
 
 on:
   push:
     branches:
       - main
+    # Release tags from release-please. Path filters do not apply to tags.
+    tags:
+      - "v*"
     paths:
       - Dockerfile
       - .dockerignore
@@ -185,7 +193,9 @@ jobs:
   # Keep the publish-dry-run job below in sync with any change here.
   publish:
     name: Publish
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -230,19 +240,49 @@ jobs:
           # renovate: datasource=github-releases depName=jdx/mise
           version: 2026.12.3
 
+      # A release tag must be vX.Y.Z and must not exist yet: release tags never
+      # move. Any registry error other than "manifest unknown" could hide an
+      # existing tag, so it fails the run too.
+      - name: Choose the tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+              if [[ ! "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+                  echo "::error::${GITHUB_REF_NAME} is not a vX.Y.Z release tag"
+                  exit 1
+              fi
+              tag="${BASH_REMATCH[1]}"
+              echo "release=true" >>"${GITHUB_OUTPUT}"
+          else
+              tag="${GITHUB_SHA:0:12}"
+              echo "release=false" >>"${GITHUB_OUTPUT}"
+          fi
+          echo "tag=${tag}" >>"${GITHUB_OUTPUT}"
+
       # crane writes every manifest byte for byte and, on failure, prints the
       # registry's own error response without debug output, so no token ends
-      # up in this public log. The tag is this repository's commit.
+      # up in this public log.
       - name: Push by digest
         id: push
         env:
           ARCHIVE: ${{ runner.temp }}/jwt-gate.oci.tar
           LAYOUT: ${{ runner.temp }}/layout
+          TAG: ${{ steps.tag.outputs.tag }}
+          RELEASE: ${{ steps.tag.outputs.release }}
         run: |
           mkdir -p "${LAYOUT}"
           tar -xf "${ARCHIVE}" -C "${LAYOUT}"
           digest="$(jq -r '.manifests[0].digest' "${LAYOUT}/index.json")"
-          tag="${GITHUB_SHA:0:12}"
+          tag="${TAG}"
+          if [[ "${RELEASE}" == "true" ]]; then
+              if out="$(crane digest "${IMAGE}:${tag}" 2>&1)"; then
+                  echo "::error::${IMAGE}:${tag} already exists; release tags never move"
+                  exit 1
+              elif ! grep -qi 'manifest unknown' <<<"${out}"; then
+                  echo "::error::Could not check ${IMAGE}:${tag}: ${out}"
+                  exit 1
+              fi
+          fi
           for attempt in 1 2 3; do
               if crane push "${LAYOUT}" "${IMAGE}:${tag}"; then
                   break
@@ -268,29 +308,9 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
-      # Release tag YYYY.MM.DD (UTC) for consumers that soak by tag age, such as
-      # DevSecNinja/image-release-ledger, which records when each tag was first
-      # seen. An existing date tag never moves: a second build on the same day
-      # keeps only its sha tag and `latest`, and the summary says so.
-      - name: Add date tag
-        id: date
-        env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: |
-          date_tag="$(date -u +%Y.%m.%d)"
-          if out="$(crane digest "${IMAGE}:${date_tag}" 2>&1)"; then
-              echo "::warning::${IMAGE}:${date_tag} already exists; it is not moved. This build is ${IMAGE}@${DIGEST}."
-              echo "tag=" >>"${GITHUB_OUTPUT}"
-          elif grep -qi 'manifest unknown' <<<"${out}"; then
-              crane tag "${IMAGE}@${DIGEST}" "${date_tag}"
-              echo "tag=${date_tag}" >>"${GITHUB_OUTPUT}"
-          else
-              # Any other error could hide an existing tag; never risk moving it.
-              echo "::error::Could not check ${IMAGE}:${date_tag}: ${out}"
-              exit 1
-          fi
-
+      # Only releases move latest; commit tags from main never do.
       - name: Move latest
+        if: steps.tag.outputs.release == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: crane tag "${IMAGE}@${DIGEST}" latest
@@ -299,16 +319,15 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           TAG: ${{ steps.push.outputs.tag }}
-          DATE_TAG: ${{ steps.date.outputs.tag }}
+          RELEASE: ${{ steps.tag.outputs.release }}
         run: |-
           {
               echo "### Published"
               echo
-              echo "- Image: \`${IMAGE}:${TAG}@${DIGEST}\` (also \`latest\`)"
-              if [[ -n "${DATE_TAG}" ]]; then
-                  echo "- Release tag: \`${IMAGE}:${DATE_TAG}@${DIGEST}\`"
+              if [[ "${RELEASE}" == "true" ]]; then
+                  echo "- Release: \`${IMAGE}:${TAG}@${DIGEST}\` (also \`latest\`)"
               else
-                  echo "- Release tag: none, today's date tag already existed and was not moved"
+                  echo "- Commit build: \`${IMAGE}:${TAG}@${DIGEST}\` (not a release; \`latest\` unchanged)"
               fi
               echo "- Verify: \`gh attestation verify oci://${IMAGE}@${DIGEST} --owner DevSecNinja\`"
           } >>"${GITHUB_STEP_SUMMARY}"
@@ -316,10 +335,10 @@ jobs:
   # Pull requests: runs Publish's setup in the same environment (the image
   # archive plus .mise.toml only, no full checkout) and the same crane push,
   # digest check and tag commands, against a throwaway local registry instead
-  # of GHCR. Keep that shared part in sync with Publish. It does not cover GHCR
-  # login, provenance attestation, the push retries or an existing date tag,
-  # and the local registry is more lenient than GHCR, so it does not prove
-  # GHCR accepts the push.
+  # of GHCR, for both a commit tag and a release tag. Keep that shared part in
+  # sync with Publish. It does not cover GHCR login, provenance attestation, the
+  # push retries or an existing release tag, and the local registry is more
+  # lenient than GHCR, so it does not prove GHCR accepts the push.
   publish-dry-run:
     name: Publish dry run
     if: github.event_name == 'pull_request' && needs.build.outputs.image == 'true'
@@ -371,12 +390,12 @@ jobs:
           tag="${GITHUB_SHA:0:12}"
           crane push "${LAYOUT}" "${IMAGE}:${tag}"
           pushed="$(crane digest "${IMAGE}:${tag}")"
-          date_tag="$(date -u +%Y.%m.%d)"
-          out="$(crane digest "${IMAGE}:${date_tag}" 2>&1)" || true
+          release_tag="0.0.0"
+          out="$(crane digest "${IMAGE}:${release_tag}" 2>&1)" || true
           grep -qi 'manifest unknown' <<<"${out}"
-          crane tag "${IMAGE}@${digest}" "${date_tag}"
+          crane push "${LAYOUT}" "${IMAGE}:${release_tag}"
           crane tag "${IMAGE}@${digest}" latest
-          for ref in "${tag}" "${date_tag}" latest; do
+          for ref in "${tag}" "${release_tag}" latest; do
               got="$(crane digest "${IMAGE}:${ref}")"
               if [[ "${got}" != "${digest}" ]]; then
                   echo "::error::${ref} is ${got}, expected the built index ${digest}"
@@ -387,4 +406,4 @@ jobs:
               echo "::error::Registry digest ${pushed} differs from the built index ${digest}"
               exit 1
           fi
-          echo "Dry run kept the index digest ${digest} for ${tag}, ${date_tag} and latest"
+          echo "Dry run kept the index digest ${digest} for ${tag}, ${release_tag} and latest"
