@@ -8,13 +8,15 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 )
 
-// Config is the JSON configuration file. ${VAR} references are expanded from
-// the environment before parsing.
+// Config is the JSON configuration file. After parsing, ${VAR} references in
+// string values are replaced from the environment; an unset variable is an
+// error.
 type Config struct {
 	// Issuer is the exact iss claim, for example https://id.example.com.
 	Issuer string `json:"issuer"`
@@ -42,15 +44,18 @@ type Route struct {
 	// Resource is the protected resource URL. Tokens must carry it in aud,
 	// and it is the resource in the RFC 9728 metadata.
 	Resource string `json:"resource"`
-	// Scope is the scope the token must carry in scp or scope.
+	// Scope is the scope the token must carry in its scope claim.
 	Scope string `json:"scope"`
 	// ResourceName is the human-readable name in the metadata.
 	ResourceName string `json:"resource_name,omitempty"`
 	// AllowedClients, when set, limits the route to these client_id values.
 	AllowedClients []string `json:"allowed_clients,omitempty"`
-	// UpstreamTokenEnv names an environment variable whose value replaces the
-	// client's bearer token on the way upstream.
-	UpstreamTokenEnv string `json:"upstream_token_env,omitempty"`
+	// UpstreamTokenFile and UpstreamTokenEnv name the file (a Docker secret)
+	// or environment variable holding the token that replaces the client's
+	// bearer token on the way upstream. Exactly one is required: the client's
+	// token is never passed through.
+	UpstreamTokenFile string `json:"upstream_token_file,omitempty"`
+	UpstreamTokenEnv  string `json:"upstream_token_env,omitempty"`
 
 	upstreamToken string
 	host          string
@@ -81,10 +86,13 @@ const (
 	maxMaxLifetime       = 24 * time.Hour
 	defaultMaxStaleness  = time.Hour
 	maxMaxStaleness      = 24 * time.Hour
+	maxUpstreamFileSize  = 64 << 10
 	minUpstreamTokenSize = 32
 )
 
 var (
+	varRef           = regexp.MustCompile(`\$\{([^}]*)\}`)
+	varName          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	routeNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	// One RFC 6749 scope token: printable ASCII without space, " or \.
 	scopePattern = regexp.MustCompile(`^[\x21\x23-\x5B\x5D-\x7E]+$`)
@@ -100,18 +108,17 @@ var (
 
 // LoadConfig reads, expands and validates a configuration file.
 func LoadConfig(file string) (*Config, error) {
-	raw, err := os.ReadFile(file)
+	raw, err := os.ReadFile(file) //nolint:gosec // G304: the operator chooses the config path.
 	if err != nil {
 		return nil, err
 	}
-	return ParseConfig(raw, os.Getenv)
+	return ParseConfig(raw, os.LookupEnv)
 }
 
-// ParseConfig expands ${VAR} references with getenv, parses and validates.
-// Upstream tokens are read through getenv too.
-func ParseConfig(raw []byte, getenv func(string) string) (*Config, error) {
-	expanded := os.Expand(string(raw), getenv)
-	dec := json.NewDecoder(strings.NewReader(expanded))
+// ParseConfig parses, expands ${VAR} references with lookup, and validates.
+// Upstream tokens are read through lookup or from their files.
+func ParseConfig(raw []byte, lookup func(string) (string, bool)) (*Config, error) {
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	var cfg Config
 	if err := dec.Decode(&cfg); err != nil {
@@ -121,13 +128,70 @@ func ParseConfig(raw []byte, getenv func(string) string) (*Config, error) {
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, errors.New("parse config: unexpected data after the JSON object")
 	}
-	if err := cfg.validate(getenv); err != nil {
+	if err := cfg.expand(lookup); err != nil {
+		return nil, err
+	}
+	if err := cfg.validate(lookup); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
 }
 
-func (c *Config) validate(getenv func(string) string) error {
+// expand replaces ${VAR} in every string value. Expanding after parsing means
+// a variable's value can never change the JSON structure.
+func (c *Config) expand(lookup func(string) (string, bool)) error {
+	var errs []error
+	ex := func(field string, s *string) {
+		v, err := expandString(field, *s, lookup)
+		errs = append(errs, err)
+		*s = v
+	}
+	ex("issuer", &c.Issuer)
+	ex("jwks_url", &c.JWKSURL)
+	for i := range c.Algorithms {
+		ex("algorithms", &c.Algorithms[i])
+	}
+	for name, r := range c.Routes {
+		if r == nil {
+			continue
+		}
+		f := "routes." + name + "."
+		ex(f+"resource", &r.Resource)
+		ex(f+"scope", &r.Scope)
+		ex(f+"resource_name", &r.ResourceName)
+		ex(f+"upstream_token_file", &r.UpstreamTokenFile)
+		ex(f+"upstream_token_env", &r.UpstreamTokenEnv)
+		for i := range r.AllowedClients {
+			ex(f+"allowed_clients", &r.AllowedClients[i])
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// expandString replaces ${NAME} references. Errors name the field and the
+// variable, never a value. A bare $NAME is left as it is.
+func expandString(field, s string, lookup func(string) (string, bool)) (string, error) {
+	var errs []error
+	if strings.Count(s, "${") != len(varRef.FindAllStringIndex(s, -1)) {
+		errs = append(errs, fmt.Errorf("%s: unterminated ${ reference", field))
+	}
+	out := varRef.ReplaceAllStringFunc(s, func(ref string) string {
+		name := ref[2 : len(ref)-1]
+		if !varName.MatchString(name) {
+			errs = append(errs, fmt.Errorf("%s: %q is not a valid variable name", field, name))
+			return ref
+		}
+		v, ok := lookup(name)
+		if !ok {
+			errs = append(errs, fmt.Errorf("%s: environment variable %s is not set", field, name))
+			return ref
+		}
+		return v
+	})
+	return out, errors.Join(errs...)
+}
+
+func (c *Config) validate(lookup func(string) (string, bool)) error {
 	var errs []error
 	if err := checkURL("issuer", c.Issuer, c.AllowHTTPIssuer); err != nil {
 		errs = append(errs, err)
@@ -198,15 +262,76 @@ func (c *Config) validate(getenv func(string) string) error {
 		if !scopePattern.MatchString(r.Scope) {
 			errs = append(errs, fmt.Errorf("route %q: scope must be one non-empty scope token", name))
 		}
-		if r.UpstreamTokenEnv != "" {
-			r.upstreamToken = getenv(r.UpstreamTokenEnv)
-			if len(r.upstreamToken) < minUpstreamTokenSize || strings.ContainsAny(r.upstreamToken, " \t\r\n") {
-				errs = append(errs, fmt.Errorf("route %q: %s must hold a token of at least %d characters without whitespace",
-					name, r.UpstreamTokenEnv, minUpstreamTokenSize))
-			}
+		if err := r.loadUpstreamToken(lookup); err != nil {
+			errs = append(errs, fmt.Errorf("route %q: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// loadUpstreamToken reads the route's upstream token. Errors name the source,
+// never the value.
+func (r *Route) loadUpstreamToken(lookup func(string) (string, bool)) error {
+	var source string
+	switch {
+	case r.UpstreamTokenFile != "" && r.UpstreamTokenEnv != "":
+		return errors.New("set upstream_token_file or upstream_token_env, not both")
+	case r.UpstreamTokenEnv != "":
+		source = "environment variable " + r.UpstreamTokenEnv
+		v, ok := lookup(r.UpstreamTokenEnv)
+		if !ok {
+			return fmt.Errorf("%s is not set", source)
+		}
+		r.upstreamToken = v
+	case r.UpstreamTokenFile != "":
+		source = "file " + r.UpstreamTokenFile
+		v, err := readTokenFile(r.UpstreamTokenFile)
+		if err != nil {
+			return fmt.Errorf("%s: %w", source, err)
+		}
+		r.upstreamToken = v
+	default:
+		return errors.New("upstream_token_file or upstream_token_env is required; the client's token is never passed through")
+	}
+	if !validUpstreamToken(r.upstreamToken) {
+		r.upstreamToken = ""
+		return fmt.Errorf("%s must hold at least %d visible ASCII characters without whitespace", source, minUpstreamTokenSize)
+	}
+	return nil
+}
+
+func readTokenFile(file string) (string, error) {
+	if !filepath.IsAbs(file) {
+		return "", errors.New("path must be absolute")
+	}
+	f, err := os.Open(file) //nolint:gosec // G304: the operator chooses the secret path.
+	if err != nil {
+		return "", errors.New("cannot be read")
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxUpstreamFileSize+1))
+	if err != nil {
+		return "", errors.New("cannot be read")
+	}
+	if len(b) > maxUpstreamFileSize {
+		return "", fmt.Errorf("is larger than %d bytes", maxUpstreamFileSize)
+	}
+	s := strings.TrimSuffix(string(b), "\n")
+	return strings.TrimSuffix(s, "\r"), nil
+}
+
+// validUpstreamToken accepts only visible ASCII, so the token cannot break
+// the Authorization header.
+func validUpstreamToken(s string) bool {
+	if len(s) < minUpstreamTokenSize {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 func checkURL(field, raw string, allowHTTP bool) error {

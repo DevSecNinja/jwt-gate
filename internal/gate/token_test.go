@@ -134,7 +134,7 @@ func TestTokenThreats(t *testing.T) {
 	}
 
 	t.Run("T27_query_and_cookie_tokens", func(t *testing.T) {
-		req, err := http.NewRequest(http.MethodGet, "/verify/metrics?access_token="+valid, nil)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "/verify/metrics?access_token="+valid, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

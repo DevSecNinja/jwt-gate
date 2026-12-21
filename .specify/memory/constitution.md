@@ -1,5 +1,10 @@
 <!--
 Sync Impact Report
+Version change: 1.0.0 -> 1.1.0 (MINOR): principle III now allows upstream
+tokens from a file and requires one on every route (no token passthrough).
+Templates checked: no edits needed. Follow-up TODOs: none.
+
+Previous report:
 Version change: template -> 1.0.0 (initial ratification)
 Principles added: I. Security First and Fail Closed; II. Hardened, Pinned
 Supply Chain; III. No Secrets in Logs or Artifacts; IV. Tests Before Merge
@@ -60,8 +65,9 @@ hides the exposure.
     never logged, echoed in responses, or written to disk. Decision logs
     carry only the route, request metadata without the query string, the
     outcome and, for verified tokens, `sub`, `client_id` and `jti`.
-- Upstream tokens come from the environment at startup and must be present
-    and well-formed, or the gate refuses to start.
+- Upstream tokens come from a file (a Docker secret) or the environment at
+    startup and must be present and well-formed, or the gate refuses to
+    start. Every route has one: the client's token is never passed through.
 - Plaintext secrets are never committed. Tests build their fixtures at run
     time.
 
@@ -138,4 +144,4 @@ principle, MINOR for adding one or materially expanding guidance, PATCH for
 clarifications. Runtime guidance for agents lives in
 `.github/copilot-instructions.md`.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21
+**Version**: 1.1.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21

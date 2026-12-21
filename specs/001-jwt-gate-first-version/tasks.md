@@ -47,9 +47,9 @@ lands.
 - [x] T017 [US2] Name the existing deny tests after their threats (T01 to T06, T16 to T18, T21 to T23, T27, T28, T30, T37, T41) (hardening 1)
 - [x] T018 [P] [US2] Key set tests T10, T11, T26, T42: unknown-`kid` flood, key filtering, staleness, oversized, non-JSON, empty, duplicate `kid` in internal/gate/keys_test.go (hardening 2)
 - [x] T019 [US2] Own key set fetcher in internal/gate/keys.go: no redirects, 1 MiB cap, filtering, memory store per refresh, staleness, shared unknown-`kid` refresh, `Retry-After` on 503 (hardening 2)
-- [ ] T020 [P] [US2] Config tests T39, T40, T44, T45: secrets absent from errors, bad upstream tokens, unset variables, missing upstream token (hardening 2)
-- [ ] T021 [US2] Config: expand `${VAR}` after decoding and fail on unset variables, `upstream_token_file`, mandatory upstream token, `jwks_max_staleness` (hardening 2)
-- [ ] T022 [US2] Amend the constitution: upstream tokens from the environment or a file (MINOR) (hardening 2)
+- [x] T020 [P] [US2] Config tests T39, T40, T44, T45: secrets absent from errors, bad upstream tokens, unset variables, missing upstream token (hardening 2)
+- [x] T021 [US2] Config: expand `${VAR}` after decoding and fail on unset variables, `upstream_token_file`, mandatory upstream token, `jwks_max_staleness` (hardening 2)
+- [x] T022 [US2] Amend the constitution: upstream tokens from the environment or a file (MINOR) (hardening 2)
 
 **Checkpoint**: every threat in threat-model.md has a passing test.
 
@@ -61,15 +61,15 @@ lands.
 ## Phase 6: User Story 4 - Operable, hardened deployment (P3)
 
 - [x] T025 [US4] `/healthz`, `/readyz` and the `healthcheck` subcommand (#2)
-- [ ] T026 [P] [US4] Server construction with timeouts in internal/gate/server.go and test T43 (hardening 2)
-- [ ] T027 [US4] `check-config` subcommand and cmd/jwt-gate/main_test.go for `check-config` and `healthcheck` exit codes (hardening 2)
-- [ ] T028 [P] [US4] Stricter .golangci.yml: gosec, errorlint, noctx, bodyclose and friends (hardening 2)
-- [ ] T029 [P] [US4] README and examples/jwt-gate.json: upstream token files, no passthrough advice, new fields (hardening 2)
+- [x] T026 [P] [US4] Server construction with timeouts in internal/gate/server.go and test T43 (hardening 2)
+- [x] T027 [US4] `check-config` subcommand and cmd/jwt-gate/main_test.go for `check-config` and `healthcheck` exit codes (hardening 2)
+- [x] T028 [P] [US4] Stricter .golangci.yml: gosec, errorlint, noctx, bodyclose and friends (hardening 2)
+- [x] T029 [P] [US4] README and examples/jwt-gate.json: upstream token files, no passthrough advice, new fields (hardening 2)
 
 ## Phase 7: Polish and cross-cutting
 
-- [ ] T030 Confirm every threat ID in threat-model.md appears in a test name (hardening 2)
-- [ ] T031 Run `mise exec -- lefthook run pre-commit --all-files`, `go test -race -cover ./...` and the image build; record coverage in the PR (every PR)
+- [x] T030 Confirm every threat ID in threat-model.md appears in a test name (hardening 2)
+- [x] T031 Run `mise exec -- lefthook run pre-commit --all-files`, `go test -race -cover ./...` and the image build; record coverage in the PR (every PR)
 
 ## Dependencies
 
