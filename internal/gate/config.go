@@ -28,6 +28,9 @@ type Config struct {
 	// MaxTokenLifetime caps exp - iat, so a long-lived token cannot widen the
 	// replay window. Default 1h.
 	MaxTokenLifetime *Duration `json:"max_token_lifetime,omitempty"`
+	// JWKSMaxStaleness is how long the last good key set stays in use when
+	// refreshes fail. After that the gate is not ready. Default 1h.
+	JWKSMaxStaleness *Duration `json:"jwks_max_staleness,omitempty"`
 	// AllowHTTPIssuer permits a plain-HTTP issuer and JWKS URL. Tests only.
 	AllowHTTPIssuer bool `json:"allow_http_issuer,omitempty"`
 	// Routes maps a route name, used in /verify/<name>, to its rules.
@@ -76,6 +79,8 @@ const (
 	defaultMaxLifetime   = time.Hour
 	minMaxLifetime       = time.Minute
 	maxMaxLifetime       = 24 * time.Hour
+	defaultMaxStaleness  = time.Hour
+	maxMaxStaleness      = 24 * time.Hour
 	minUpstreamTokenSize = 32
 )
 
@@ -153,6 +158,13 @@ func (c *Config) validate(getenv func(string) string) error {
 	}
 	if l := time.Duration(*c.MaxTokenLifetime); l < minMaxLifetime || l > maxMaxLifetime {
 		errs = append(errs, fmt.Errorf("max_token_lifetime must be between %s and %s", minMaxLifetime, maxMaxLifetime))
+	}
+	if c.JWKSMaxStaleness == nil {
+		d := Duration(defaultMaxStaleness)
+		c.JWKSMaxStaleness = &d
+	}
+	if l := time.Duration(*c.JWKSMaxStaleness); l < jwksRefresh || l > maxMaxStaleness {
+		errs = append(errs, fmt.Errorf("jwks_max_staleness must be between %s and %s", jwksRefresh, maxMaxStaleness))
 	}
 	if len(c.Routes) == 0 {
 		errs = append(errs, errors.New("at least one route is required"))
