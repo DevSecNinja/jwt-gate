@@ -1,0 +1,69 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    ":dependencyDashboard",
+    ":semanticCommits",
+    "github>DevSecNinja/.github//.renovate/autoMerge.json5",
+    "github>DevSecNinja/.github//.renovate/base.json5",
+    "github>DevSecNinja/.github//.renovate/customManagers.json5",
+    "github>DevSecNinja/.github//.renovate/groups.json5",
+    "github>DevSecNinja/.github//.renovate/labels.json5",
+    "github>DevSecNinja/.github//.renovate/packageRules.json5",
+    "github>DevSecNinja/.github//.renovate/semanticCommits.json5",
+  ],
+  postUpdateOptions: ["gomodTidy"],
+  packageRules: [
+    {
+      // This repository does not soak: consumers soak the published digest
+      // (DevSecNinja/truenas-apps holds each new release tag 14 days through
+      // DevSecNinja/image-release-ledger). Image build inputs (the Go builder,
+      // the dhi.io/static base) are taken without waiting, in one weekly PR so
+      // there is at most one rebuild a week. It merges once the build and
+      // Trivy gate pass; the shared rules keep majors on manual merge.
+      description: "Take image build inputs without a soak, in one weekly PR that merges after the gate",
+      matchDatasources: ["docker"],
+      minimumReleaseAge: "0",
+      additionalBranchPrefix: "",
+      groupName: "build inputs",
+      groupSlug: "build-inputs",
+      schedule: ["* 0-7 * * 6"],
+      rebaseWhen: "auto",
+    },
+    {
+      // The Go builder is the floating golang:1.27-alpine tag pinned by
+      // digest. The shared rules disable digest-only updates, which would
+      // freeze the compiled standard library at whatever patch release the
+      // digest held. Follow its patch releases by digest, in the weekly
+      // build-inputs PR.
+      description: "Follow the golang builder tag by digest",
+      matchDatasources: ["docker"],
+      matchPackageNames: ["docker.io/library/golang"],
+      matchUpdateTypes: ["digest"],
+      enabled: true,
+    },
+    {
+      // DHI prunes superseded tags, and with rangeStrategy "pin" the image
+      // would silently drop off the dashboard once its pinned tag is gone
+      // (DevSecNinja/truenas-apps#634).
+      description: "Keep dhi.io images tracked after DHI prunes their pinned tag",
+      matchDatasources: ["docker"],
+      matchPackageNames: ["dhi.io/**"],
+      rangeStrategy: "replace",
+    },
+    {
+      // The JWT and JWKS libraries are the security core of this gate. Every
+      // update waits for the owner's review instead of merging on green CI.
+      description: "Review JWT and JWKS library updates by hand",
+      matchManagers: ["gomod"],
+      matchPackageNames: [
+        "github.com/golang-jwt/jwt/v5",
+        "github.com/MicahParks/keyfunc/v3",
+        "github.com/MicahParks/jwkset",
+      ],
+      automerge: false,
+      addLabels: ["merge: manual"],
+    },
+  ],
+}

@@ -1,0 +1,12 @@
+# renovate: datasource=github-releases depName=jdx/mise
+min_version = "2026.12.1"
+
+# crane (aqua:google/go-containerregistry) and Trivy are used by
+# .github/workflows/build.yml; the others by the shared lint workflow.
+[tools]
+actionlint = "1.7.12"
+"aqua:google/go-containerregistry" = "0.22.1"
+gitleaks = "8.30.1"
+trivy = "0.77.0"
+yamlfmt = "0.21.0"
+zizmor = "1.33.1"

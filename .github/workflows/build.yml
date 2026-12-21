@@ -1,0 +1,388 @@
+---
+# Builds jwt-gate from this repository and publishes it to
+# ghcr.io/devsecninja/jwt-gate.
+#
+# Trust boundary: the build job runs this repository's code (go test, go build)
+# and therefore holds no write token, no OIDC token and no registry push
+# credentials. It exports the image, with its SBOM and provenance attestations,
+# as an OCI archive. The publish job never executes repository code: it only
+# copies that archive to GHCR by digest, attests it, and moves `latest`.
+#
+# This repository does not soak: consumers such as DevSecNinja/truenas-apps
+# soak each published `YYYY.MM.DD` tag through DevSecNinja/image-release-ledger.
+name: Build image
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - cmd/**
+      - internal/**
+      - .mise.toml
+      - .github/workflows/build.yml
+  pull_request:
+    paths:
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - cmd/**
+      - internal/**
+      - .mise.toml
+      - .github/workflows/build.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  IMAGE: ghcr.io/devsecninja/jwt-gate
+  # svlnas, the only host that runs this image (in
+  # DevSecNinja/truenas-apps), is amd64. Add linux/arm64
+  # here when an arm64 host needs it; the scan and publish steps follow.
+  PLATFORMS: linux/amd64
+
+jobs:
+  build:
+    name: Build and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.creds.outputs.available }}
+    steps:
+      - name: Harden runner
+        uses: DevSecNinja/.github/actions/harden-runner@be4ad185104ac024876f6a1db398786a5511d435 # v6.1.0
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          # No cache: this job builds the published artifact, so it must not
+          # restore anything another workflow run could have written.
+          cache: false
+
+      # Unit tests, with the race detector, gate the build.
+      - name: Unit tests
+        run: go test -race -count=1 ./...
+
+      # Pull requests from other forks and from Dependabot get no repository
+      # secrets, and dhi.io rejects anonymous pulls. They run the unit tests
+      # only; the image is built and scanned again on main before anything is
+      # published. Outside pull requests the credentials are required.
+      - name: Check registry credentials
+        id: creds
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "${DOCKERHUB_TOKEN}" ]]; then
+              echo "available=true" >>"${GITHUB_OUTPUT}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+              echo "::notice::No dhi.io credentials in this pull request (fork or Dependabot): skipping the image build, scan and publish dry run"
+              echo "available=false" >>"${GITHUB_OUTPUT}"
+          else
+              echo "::error::The DOCKERHUB_USERNAME and DOCKERHUB_TOKEN secrets are required to build the image"
+              exit 1
+          fi
+
+      - name: Set up Buildx
+        if: steps.creds.outputs.available == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # dhi.io rejects anonymous pulls. BuildKit uses the credentials only to
+      # pull the base image; RUN steps cannot read them.
+      - name: Authenticate to dhi.io
+        if: steps.creds.outputs.available == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build
+        if: steps.creds.outputs.available == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          build-args: REVISION=${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+          # GHCR links a package to its repository through annotations on the
+          # image index.
+          annotations: |
+            index:org.opencontainers.image.source=https://github.com/DevSecNinja/jwt-gate
+            index:org.opencontainers.image.description=Traefik ForwardAuth server that validates bearer JWTs per route and serves RFC 9728 metadata
+            index:org.opencontainers.image.licenses=MIT AND BSD-3-Clause AND Apache-2.0
+          outputs: type=oci,dest=${{ runner.temp }}/jwt-gate.oci.tar
+
+      - name: Install Trivy
+        if: steps.creds.outputs.available == 'true'
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          # Only Trivy, pinned in .mise.toml. No cache, as for Go above.
+          install_args: trivy
+          cache: false
+          # renovate: datasource=github-releases depName=jdx/mise
+          version: 2026.12.3
+
+      # Gate: any fixable HIGH or CRITICAL finding, in the base packages or in
+      # the Go modules and standard library compiled into the binary, fails the
+      # run, so nothing is published and `latest` does not move. Each platform
+      # is re-exported from the build cache as a Docker archive, the format
+      # `trivy image --input` reads (it does not read OCI archives).
+      - name: Scan each platform
+        if: steps.creds.outputs.available == 'true'
+        env:
+          SCAN_DIR: ${{ runner.temp }}/scan
+        run: |
+          mkdir -p "${SCAN_DIR}"
+          IFS=',' read -r -a platforms <<<"${PLATFORMS}"
+          rc=0
+          for platform in "${platforms[@]}"; do
+              arch="${platform#linux/}"
+              docker buildx build --quiet --platform "${platform}" -f Dockerfile \
+                  --build-arg "REVISION=${GITHUB_SHA}" \
+                  --provenance=false --sbom=false \
+                  --output "type=docker,dest=${SCAN_DIR}/${arch}.tar" .
+              echo "::group::Trivy ${platform}"
+              trivy image --quiet --input "${SCAN_DIR}/${arch}.tar" \
+                  --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+                  --exit-code 1 --format table || rc=1
+              echo "::endgroup::"
+          done
+          exit "${rc}"
+
+      # Pull requests upload it too, for the publish dry run below.
+      - name: Upload image archive
+        if: steps.creds.outputs.available == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jwt-gate-oci
+          path: ${{ runner.temp }}/jwt-gate.oci.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  # Push with `crane push` and tag with `crane tag`, not
+  # `skopeo copy --all --preserve-digests`: with the workflow's GITHUB_TOKEN,
+  # GHCR rejected the image index PUT for this build-then-push layout and
+  # skopeo hid GHCR's response (DevSecNinja/excalidraw-image#8 and #9).
+  # Keep the publish-dry-run job below in sync with any change here.
+  publish:
+    name: Publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Harden runner
+        uses: DevSecNinja/.github/actions/harden-runner@be4ad185104ac024876f6a1db398786a5511d435 # v6.1.0
+
+      - name: Download image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jwt-gate-oci
+          path: ${{ runner.temp }}
+
+      - name: Authenticate to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only .mise.toml, so mise can install the pinned crane. This job still
+      # never runs repository code beyond that tool.
+      - name: Check out the tool pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .mise.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Install crane
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          # Only crane, pinned in .mise.toml. No cache in a job that holds
+          # packages: write.
+          install_args: aqua:google/go-containerregistry
+          cache: false
+          # renovate: datasource=github-releases depName=jdx/mise
+          version: 2026.12.3
+
+      # crane writes every manifest byte for byte and, on failure, prints the
+      # registry's own error response without debug output, so no token ends
+      # up in this public log. The tag is this repository's commit.
+      - name: Push by digest
+        id: push
+        env:
+          ARCHIVE: ${{ runner.temp }}/jwt-gate.oci.tar
+          LAYOUT: ${{ runner.temp }}/layout
+        run: |
+          mkdir -p "${LAYOUT}"
+          tar -xf "${ARCHIVE}" -C "${LAYOUT}"
+          digest="$(jq -r '.manifests[0].digest' "${LAYOUT}/index.json")"
+          tag="${GITHUB_SHA:0:12}"
+          for attempt in 1 2 3; do
+              if crane push "${LAYOUT}" "${IMAGE}:${tag}"; then
+                  break
+              fi
+              if [[ "${attempt}" -eq 3 ]]; then
+                  echo "::error::crane push failed 3 times; the registry's response is in the log above"
+                  exit 1
+              fi
+              sleep $((attempt * 15))
+          done
+          pushed="$(crane digest "${IMAGE}:${tag}")"
+          if [[ "${pushed}" != "${digest}" ]]; then
+              echo "::error::Registry digest ${pushed} differs from the built index ${digest}"
+              exit 1
+          fi
+          echo "digest=${digest}" >>"${GITHUB_OUTPUT}"
+          echo "tag=${tag}" >>"${GITHUB_OUTPUT}"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # Release tag YYYY.MM.DD (UTC) for consumers that soak by tag age, such as
+      # DevSecNinja/image-release-ledger, which records when each tag was first
+      # seen. An existing date tag never moves: a second build on the same day
+      # keeps only its sha tag and `latest`, and the summary says so.
+      - name: Add date tag
+        id: date
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          date_tag="$(date -u +%Y.%m.%d)"
+          if out="$(crane digest "${IMAGE}:${date_tag}" 2>&1)"; then
+              echo "::warning::${IMAGE}:${date_tag} already exists; it is not moved. This build is ${IMAGE}@${DIGEST}."
+              echo "tag=" >>"${GITHUB_OUTPUT}"
+          elif grep -qi 'manifest unknown' <<<"${out}"; then
+              crane tag "${IMAGE}@${DIGEST}" "${date_tag}"
+              echo "tag=${date_tag}" >>"${GITHUB_OUTPUT}"
+          else
+              # Any other error could hide an existing tag; never risk moving it.
+              echo "::error::Could not check ${IMAGE}:${date_tag}: ${out}"
+              exit 1
+          fi
+
+      - name: Move latest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: crane tag "${IMAGE}@${DIGEST}" latest
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.push.outputs.tag }}
+          DATE_TAG: ${{ steps.date.outputs.tag }}
+        run: |-
+          {
+              echo "### Published"
+              echo
+              echo "- Image: \`${IMAGE}:${TAG}@${DIGEST}\` (also \`latest\`)"
+              if [[ -n "${DATE_TAG}" ]]; then
+                  echo "- Release tag: \`${IMAGE}:${DATE_TAG}@${DIGEST}\`"
+              else
+                  echo "- Release tag: none, today's date tag already existed and was not moved"
+              fi
+              echo "- Verify: \`gh attestation verify oci://${IMAGE}@${DIGEST} --owner DevSecNinja\`"
+          } >>"${GITHUB_STEP_SUMMARY}"
+
+  # Pull requests: runs Publish's setup in the same environment (the image
+  # archive plus .mise.toml only, no full checkout) and the same crane push,
+  # digest check and tag commands, against a throwaway local registry instead
+  # of GHCR. Keep that shared part in sync with Publish. It does not cover GHCR
+  # login, provenance attestation, the push retries or an existing date tag,
+  # and the local registry is more lenient than GHCR, so it does not prove
+  # GHCR accepts the push.
+  publish-dry-run:
+    name: Publish dry run
+    if: github.event_name == 'pull_request' && needs.build.outputs.image == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      registry:
+        image: docker.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    env:
+      IMAGE: localhost:5000/jwt-gate
+    steps:
+      - name: Harden runner
+        uses: DevSecNinja/.github/actions/harden-runner@be4ad185104ac024876f6a1db398786a5511d435 # v6.1.0
+
+      - name: Download image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: jwt-gate-oci
+          path: ${{ runner.temp }}
+
+      - name: Check out the tool pins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .mise.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Install crane
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: aqua:google/go-containerregistry
+          cache: false
+          # renovate: datasource=github-releases depName=jdx/mise
+          version: 2026.12.3
+
+      - name: Push by digest, then tag
+        env:
+          ARCHIVE: ${{ runner.temp }}/jwt-gate.oci.tar
+          LAYOUT: ${{ runner.temp }}/layout
+        run: |-
+          mkdir -p "${LAYOUT}"
+          tar -xf "${ARCHIVE}" -C "${LAYOUT}"
+          digest="$(jq -r '.manifests[0].digest' "${LAYOUT}/index.json")"
+          tag="${GITHUB_SHA:0:12}"
+          crane push "${LAYOUT}" "${IMAGE}:${tag}"
+          pushed="$(crane digest "${IMAGE}:${tag}")"
+          date_tag="$(date -u +%Y.%m.%d)"
+          out="$(crane digest "${IMAGE}:${date_tag}" 2>&1)" || true
+          grep -qi 'manifest unknown' <<<"${out}"
+          crane tag "${IMAGE}@${digest}" "${date_tag}"
+          crane tag "${IMAGE}@${digest}" latest
+          for ref in "${tag}" "${date_tag}" latest; do
+              got="$(crane digest "${IMAGE}:${ref}")"
+              if [[ "${got}" != "${digest}" ]]; then
+                  echo "::error::${ref} is ${got}, expected the built index ${digest}"
+                  exit 1
+              fi
+          done
+          if [[ "${pushed}" != "${digest}" ]]; then
+              echo "::error::Registry digest ${pushed} differs from the built index ${digest}"
+              exit 1
+          fi
+          echo "Dry run kept the index digest ${digest} for ${tag}, ${date_tag} and latest"
