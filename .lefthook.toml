@@ -1,0 +1,65 @@
+# Based on DevSecNinja/.github config-sync/templates/.lefthook.toml, with the
+# Go hooks from DevSecNinja/config-sidecar. Run with
+# `mise exec -- lefthook run pre-commit`.
+[pre-commit]
+parallel = true
+
+[pre-commit.commands.actionlint]
+run = "mise exec -- actionlint {staged_files}"
+glob = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+
+[pre-commit.commands.checkov]
+run = "mise exec -- checkov --skip-download -d ."
+
+[pre-commit.commands.format-yaml]
+run = "mise exec -- yamlfmt {staged_files}"
+glob = ["**/*.yaml", "**/*.yml"]
+stage_fixed = true
+
+[pre-commit.commands.gitleaks]
+run = "mise exec -- gitleaks git --staged --redact"
+
+[pre-commit.commands.shellcheck]
+run = "mise exec -- shellcheck {staged_files}"
+glob = ["**/*.sh"]
+
+[pre-commit.commands.shfmt]
+run = "mise exec -- shfmt --write {staged_files}"
+glob = ["**/*.sh"]
+stage_fixed = true
+
+[pre-commit.commands.trivy]
+run = "mise exec -- trivy fs --scanners misconfig,secret ."
+
+[pre-commit.commands.yamllint]
+run = "mise exec -- yamllint {staged_files}"
+glob = ["**/*.yaml", "**/*.yml"]
+
+[pre-commit.commands.zizmor]
+run = "mise exec -- zizmor {staged_files}"
+glob = [".github/workflows/*.yml", ".github/workflows/*.yaml"]
+
+[pre-commit.commands.dprint]
+run = "mise exec -- dprint fmt {staged_files}"
+glob = ["**/*.md"]
+stage_fixed = true
+
+[pre-commit.commands.format-go]
+run = "mise exec -- gofmt -w {staged_files}"
+glob = ["**/*.go"]
+stage_fixed = true
+
+[pre-commit.commands.golangci-lint]
+run = "mise exec -- golangci-lint run ./..."
+glob = ["**/*.go", "go.mod", "go.sum"]
+
+# The whole suite is small; it runs on any Go change. CI runs it again.
+[pre-commit.commands.go-test]
+run = "timeout 300 mise exec -- go test -race -count=1 ./..."
+glob = ["**/*.go", "go.mod", "go.sum"]
+
+# use_stdin passes Git's ref updates to the script. See "Pre-push conflict
+# check" in config-sync/templates/README.md in DevSecNinja/.github.
+[pre-push.commands.conflict-check]
+run = "bash scripts/pre-push-conflict-check.sh {1} {2}"
+use_stdin = true
