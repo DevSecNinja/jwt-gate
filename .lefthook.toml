@@ -22,10 +22,14 @@ run = "mise exec -- gitleaks git --staged --redact"
 [pre-commit.commands.shellcheck]
 run = "mise exec -- shellcheck {staged_files}"
 glob = ["**/*.sh"]
+# Spec Kit scripts are vendored from github/spec-kit; keep them byte for byte.
+exclude = [".specify/**"]
 
 [pre-commit.commands.shfmt]
 run = "mise exec -- shfmt --write {staged_files}"
 glob = ["**/*.sh"]
+# Spec Kit scripts are vendored from github/spec-kit; keep them byte for byte.
+exclude = [".specify/**"]
 stage_fixed = true
 
 [pre-commit.commands.trivy]
