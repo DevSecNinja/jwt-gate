@@ -5,7 +5,16 @@ run:
 linters:
   default: none
   enable:
+    # Security and correctness linters for an auth gate: HTTP bodies closed,
+    # requests carry a context, errors wrapped and compared with errors.Is,
+    # and gosec's checks.
+    - bodyclose
     - copyloopvar
+    - errorlint
+    - gosec
+    - nilerr
+    - noctx
+    - usestdlibvars
     - dupl
     - errcheck
     - ginkgolinter
@@ -30,9 +39,11 @@ linters:
   exclusions:
     generated: lax
     rules:
+      # Test fixtures build redirects, cookies and file reads on purpose.
       - path: (.+)_test.go
         linters:
           - goconst
+          - gosec
       - linters:
           - lll
         path: api/*

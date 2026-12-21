@@ -133,9 +133,7 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, r, name, route, http.StatusForbidden, "insufficient_scope", "missing scope "+route.Scope, claims)
 		return
 	}
-	if route.upstreamToken != "" {
-		w.Header().Set("Authorization", "Bearer "+route.upstreamToken)
-	}
+	w.Header().Set("Authorization", "Bearer "+route.upstreamToken)
 	g.log.Info("allowed", append(requestAttrs(r, name), claimAttrs(claims)...)...)
 	w.WriteHeader(http.StatusOK)
 }

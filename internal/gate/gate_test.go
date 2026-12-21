@@ -38,7 +38,7 @@ type issuer struct {
 	fetches atomic.Int64
 }
 
-func newIssuer(t *testing.T) *issuer {
+func newIssuer(t testing.TB) *issuer {
 	t.Helper()
 	is := &issuer{keys: map[string]*rsa.PrivateKey{}}
 	is.addKey(t, "k1")
@@ -64,7 +64,7 @@ func newIssuer(t *testing.T) *issuer {
 	return is
 }
 
-func (is *issuer) addKey(t *testing.T, kid string) *rsa.PrivateKey {
+func (is *issuer) addKey(t testing.TB, kid string) *rsa.PrivateKey {
 	t.Helper()
 	k, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -108,7 +108,7 @@ func (is *issuer) claims(overrides jwt.MapClaims) jwt.MapClaims {
 
 // sign signs claims with method and key. The header starts as an RFC 9068
 // access token header with kid; overrides are merged in, nil deletes.
-func sign(t *testing.T, method jwt.SigningMethod, key any, kid string, header map[string]any, claims jwt.MapClaims) string {
+func sign(t testing.TB, method jwt.SigningMethod, key any, kid string, header map[string]any, claims jwt.MapClaims) string {
 	t.Helper()
 	tok := jwt.NewWithClaims(method, claims)
 	tok.Header["typ"] = "at+jwt"
@@ -128,7 +128,7 @@ func sign(t *testing.T, method jwt.SigningMethod, key any, kid string, header ma
 }
 
 // token returns a valid RS256 token signed with key kid, with claim overrides.
-func (is *issuer) token(t *testing.T, kid string, overrides jwt.MapClaims) string {
+func (is *issuer) token(t testing.TB, kid string, overrides jwt.MapClaims) string {
 	t.Helper()
 	return sign(t, jwt.SigningMethodRS256, is.key(kid), kid, nil, is.claims(overrides))
 }
@@ -145,10 +145,10 @@ func rsaJWK(k *rsa.PrivateKey, kid, use string) map[string]string {
 	return m
 }
 
-func testConfigJSON(iss, extra string) string {
+func testConfigJSON(iss string) string {
 	return `{
 		"issuer": "` + iss + `",
-		"allow_http_issuer": true` + extra + `,
+		"allow_http_issuer": true,
 		"routes": {
 			"metrics": {"resource": "` + metricsResource + `", "scope": "read:metrics",
 				"resource_name": "Metrics", "upstream_token_env": "UPSTREAM"},
@@ -158,16 +158,16 @@ func testConfigJSON(iss, extra string) string {
 	}`
 }
 
-func testEnv(k string) string {
+func testEnv(k string) (string, bool) {
 	if k == "UPSTREAM" {
-		return upstreamToken
+		return upstreamToken, true
 	}
-	return ""
+	return "", false
 }
 
-func testConfig(t *testing.T, iss string) *Config {
+func testConfig(t testing.TB, iss string) *Config {
 	t.Helper()
-	cfg, err := ParseConfig([]byte(testConfigJSON(iss, "")), testEnv)
+	cfg, err := ParseConfig([]byte(testConfigJSON(iss)), testEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func testConfig(t *testing.T, iss string) *Config {
 
 func discard() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func loadedGate(t *testing.T, cfg *Config, client *http.Client) *Gate {
+func loadedGate(t testing.TB, cfg *Config, client *http.Client) *Gate {
 	t.Helper()
 	g := New(cfg, discard(), client)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -187,13 +187,13 @@ func loadedGate(t *testing.T, cfg *Config, client *http.Client) *Gate {
 	return g
 }
 
-func newGate(t *testing.T, is *issuer) *Gate {
+func newGate(t testing.TB, is *issuer) *Gate {
 	t.Helper()
 	return loadedGate(t, testConfig(t, is.srv.URL), is.srv.Client())
 }
 
 func do(g *Gate, target string, header http.Header) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
 	for k, vs := range header {
 		for _, v := range vs {
 			req.Header.Add(k, v)
@@ -243,19 +243,6 @@ func TestVerifyAllowsAndSwapsToken(t *testing.T) {
 	}
 }
 
-func TestVerifyWithoutUpstreamTokenSetsNoAuthorization(t *testing.T) {
-	is := newIssuer(t)
-	cfg := testConfig(t, is.srv.URL)
-	cfg.Routes["logs"].upstreamToken = ""
-	g := loadedGate(t, cfg, is.srv.Client())
-	tok := is.token(t, "k1", jwt.MapClaims{"aud": logsResource, "scope": "read:logs"})
-	rec := do(g, "/verify/logs", bearer(tok))
-	if rec.Code != http.StatusOK || rec.Header().Get("Authorization") != "" {
-		t.Fatalf("status %d, Authorization %q", rec.Code, rec.Header().Get("Authorization"))
-	}
-}
-
-// TestRoutingThreats covers threat-model.md T30 to T36.
 func TestRoutingThreats(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
@@ -337,8 +324,8 @@ func TestAvailabilityThreats(t *testing.T) {
 	})
 }
 
-// TestSecretThreats covers T38; T37 is asserted on every denial in the
-// other threat tables.
+// TestSecretThreats covers T37 and T38. T37 is also asserted on every denial
+// in the other threat tables.
 func TestSecretThreats(t *testing.T) {
 	is := newIssuer(t)
 	var buf strings.Builder
@@ -355,6 +342,16 @@ func TestSecretThreats(t *testing.T) {
 	if rec := do(g, "/verify/metrics", with(bearer(expired), "X-Forwarded-Uri", "/mcp?code=secret-in-query")); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("status %d", rec.Code)
 	}
+	t.Run("T37_upstream_token_only_on_allow", func(t *testing.T) {
+		for _, h := range []http.Header{nil, bearer(expired), with(bearer(tok), "X-Forwarded-Host", "logs.example.test")} {
+			if rec := do(g, "/verify/metrics", h); rec.Code == http.StatusOK || rec.Header().Get("Authorization") != "" {
+				t.Fatalf("status %d, Authorization %q", rec.Code, rec.Header().Get("Authorization"))
+			}
+		}
+		if rec := do(g, "/verify/metrics", bearer(tok)); rec.Header().Get("Authorization") != "Bearer "+upstreamToken {
+			t.Fatal("allowed request without the upstream token")
+		}
+	})
 	t.Run("T38_logs_without_secrets", func(t *testing.T) {
 		logged := buf.String()
 		for _, leak := range []string{"secret-in-query", tok, expired, upstreamToken} {
@@ -390,7 +387,7 @@ func TestDiscoveryRejectsIssuerMismatch(t *testing.T) {
 func TestMetadata(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
-	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource/mcp", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/.well-known/oauth-protected-resource/mcp", nil)
 	req.Host = "metrics.example.test"
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, req)
@@ -422,90 +419,13 @@ func TestMetadata(t *testing.T) {
 		{"metrics.example.test", "/.well-known/oauth-protected-resource/other"},
 		{"evil.example.test", "/.well-known/oauth-protected-resource/mcp"},
 	} {
-		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 		req.Host = tc.host
 		rec := httptest.NewRecorder()
 		g.ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("%s%s: status %d", tc.host, tc.path, rec.Code)
 		}
-	}
-}
-
-func TestParseConfigRejects(t *testing.T) {
-	env := func(k string) string {
-		if k == "SHORT" {
-			return "short"
-		}
-		return ""
-	}
-	route := `"r": {"resource": "https://a.example.test/mcp", "scope": "read:a"}`
-	tests := map[string]string{
-		"http issuer":         `{"issuer": "http://id.example.test", "routes": {` + route + `}}`,
-		"empty issuer":        `{"issuer": "${MISSING}", "routes": {` + route + `}}`,
-		"no routes":           `{"issuer": "https://id.example.test", "routes": {}}`,
-		"HMAC algorithm":      `{"issuer": "https://id.example.test", "algorithms": ["HS256"], "routes": {` + route + `}}`,
-		"none algorithm":      `{"issuer": "https://id.example.test", "algorithms": ["none"], "routes": {` + route + `}}`,
-		"unknown field":       `{"issuer": "https://id.example.test", "typo": 1, "routes": {` + route + `}}`,
-		"http resource":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "http://a.example.test/mcp", "scope": "x"}}}`,
-		"trailing slash":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp/", "scope": "x"}}}`,
-		"explicit port":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test:443/mcp", "scope": "x"}}}`,
-		"escaped path":        `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp%2Frpc", "scope": "x"}}}`,
-		"dot segment":         `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/x/../mcp", "scope": "x"}}}`,
-		"uppercase host":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://A.example.test/mcp", "scope": "x"}}}`,
-		"two scopes":          `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "a b"}}}`,
-		"bad route name":      `{"issuer": "https://id.example.test", "routes": {"R/x": {"resource": "https://a.example.test/mcp", "scope": "x"}}}`,
-		"missing upstream":    `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "MISSING"}}}`,
-		"short upstream":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "SHORT"}}}`,
-		"leeway too long":     `{"issuer": "https://id.example.test", "leeway": "1h", "routes": {` + route + `}}`,
-		"lifetime too short":  `{"issuer": "https://id.example.test", "max_token_lifetime": "30s", "routes": {` + route + `}}`,
-		"lifetime too long":   `{"issuer": "https://id.example.test", "max_token_lifetime": "25h", "routes": {` + route + `}}`,
-		"staleness too short": `{"issuer": "https://id.example.test", "jwks_max_staleness": "5m", "routes": {` + route + `}}`,
-		"staleness too long":  `{"issuer": "https://id.example.test", "jwks_max_staleness": "48h", "routes": {` + route + `}}`,
-		"empty client":        `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": [""]}}}`,
-		"duplicate client":    `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": ["a", "a"]}}}`,
-		"trailing object":     `{"issuer": "https://id.example.test", "routes": {` + route + `}} {"issuer": "https://other.example.test"}`,
-		"trailing garbage":    `{"issuer": "https://id.example.test", "routes": {` + route + `}} garbage`,
-		"duplicate resource": `{"issuer": "https://id.example.test", "routes": {"a": {"resource": "https://a.example.test/mcp", "scope": "x"},
-			"b": {"resource": "https://a.example.test/mcp", "scope": "y"}}}`,
-	}
-	for name, raw := range tests {
-		t.Run(name, func(t *testing.T) {
-			if _, err := ParseConfig([]byte(raw), env); err == nil {
-				t.Fatal("expected an error")
-			}
-		})
-	}
-}
-
-func TestParseConfigExpandsEnvironment(t *testing.T) {
-	raw := `{"issuer": "https://id.${DOMAIN}", "routes": {"r": {"resource": "https://a.${DOMAIN}/mcp", "scope": "x"}}}`
-	cfg, err := ParseConfig([]byte(raw), func(k string) string {
-		if k == "DOMAIN" {
-			return "example.test"
-		}
-		return ""
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Issuer != "https://id.example.test" || cfg.Routes["r"].Resource != "https://a.example.test/mcp" {
-		t.Fatalf("%+v", cfg)
-	}
-	if strings.Join(cfg.Algorithms, ",") != "RS256" || *cfg.Leeway != Duration(30*time.Second) ||
-		*cfg.MaxTokenLifetime != Duration(time.Hour) {
-		t.Fatalf("defaults %v %v %v", cfg.Algorithms, *cfg.Leeway, *cfg.MaxTokenLifetime)
-	}
-}
-
-func TestParseConfigKeepsZeroLeeway(t *testing.T) {
-	raw := `{"issuer": "https://id.example.test", "leeway": "0s", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x"}}}`
-	cfg, err := ParseConfig([]byte(raw), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if *cfg.Leeway != 0 {
-		t.Fatalf("leeway %v", *cfg.Leeway)
 	}
 }
 

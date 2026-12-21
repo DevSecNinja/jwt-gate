@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -17,15 +18,22 @@ import (
 	"github.com/DevSecNinja/jwt-gate/internal/gate"
 )
 
+const defaultConfig = "/config/jwt-gate.json"
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
-		os.Exit(healthcheck(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "healthcheck":
+			os.Exit(healthcheck(os.Args[2:], os.Stderr))
+		case "check-config":
+			os.Exit(checkConfig(os.Args[2:], os.Stdout, os.Stderr))
+		}
 	}
 	os.Exit(run())
 }
 
 func run() int {
-	configPath := flag.String("config", "/config/jwt-gate.json", "path to the JSON configuration file")
+	configPath := flag.String("config", defaultConfig, "path to the JSON configuration file")
 	listen := flag.String("listen", ":8080", "listen address")
 	flag.Parse()
 
@@ -46,15 +54,7 @@ func run() int {
 		}
 	}()
 
-	srv := &http.Server{
-		Addr:              *listen,
-		Handler:           g,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    32 << 10,
-	}
+	srv := gate.NewServer(*listen, g)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("listening", "addr", *listen, "routes", len(cfg.Routes))
@@ -74,23 +74,48 @@ func run() int {
 	return 0
 }
 
+// checkConfig validates a configuration and its upstream tokens without
+// starting the server. Errors name the problem, never a secret.
+func checkConfig(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("check-config", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", defaultConfig, "path to the JSON configuration file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	cfg, err := gate.LoadConfig(*configPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%s: invalid configuration:\n%v\n", *configPath, err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: valid, %d routes\n", *configPath, len(cfg.Routes))
+	return 0
+}
+
 // healthcheck probes /healthz on the local listener; the static image has no
 // shell or HTTP client for a Docker health check.
-func healthcheck(args []string) int {
+func healthcheck(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(stderr)
 	url := fs.String("url", "http://127.0.0.1:8080/healthz", "health endpoint")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(*url)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *url, nil)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "status", resp.StatusCode)
+		_, _ = fmt.Fprintln(stderr, "status", resp.StatusCode)
 		return 1
 	}
 	return 0

@@ -1,5 +1,12 @@
 <!--
 Sync Impact Report
+Version change: 1.0.0 -> 1.1.0 (MINOR): principle I bounds how long cached
+keys are trusted when the issuer is unreachable (jwks_max_staleness) instead
+of denying at once; principle III allows upstream tokens from a file and
+requires one on every route (no token passthrough).
+Templates checked: no edits needed. Follow-up TODOs: none.
+
+Previous report:
 Version change: template -> 1.0.0 (initial ratification)
 Principles added: I. Security First and Fail Closed; II. Hardened, Pinned
 Supply Chain; III. No Secrets in Logs or Artifacts; IV. Tests Before Merge
@@ -27,7 +34,9 @@ stricter rule wins.
 - Every request is denied unless every check passes: signature against the
     issuer's keys, exact issuer, audience, expiry, not-before, issued-at and
     the route's required scope. A check that cannot run (keys not loaded,
-    issuer unreachable, configuration invalid) denies or refuses to start.
+    keys older than the configured staleness limit, configuration invalid)
+    denies or refuses to start. While the issuer is unreachable, the last
+    good keys stay in use only up to that limit.
 - There is no fallback credential, no bypass flag and no "permissive" mode.
     Only asymmetric signing algorithms from an explicit allowlist are
     accepted; `none` and HMAC are never configurable.
@@ -60,8 +69,9 @@ hides the exposure.
     never logged, echoed in responses, or written to disk. Decision logs
     carry only the route, request metadata without the query string, the
     outcome and, for verified tokens, `sub`, `client_id` and `jti`.
-- Upstream tokens come from the environment at startup and must be present
-    and well-formed, or the gate refuses to start.
+- Upstream tokens come from a file (a Docker secret) or the environment at
+    startup and must be present and well-formed, or the gate refuses to
+    start. Every route has one: the client's token is never passed through.
 - Plaintext secrets are never committed. Tests build their fixtures at run
     time.
 
@@ -138,4 +148,4 @@ principle, MINOR for adding one or materially expanding guidance, PATCH for
 clarifications. Runtime guidance for agents lives in
 `.github/copilot-instructions.md`.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21
+**Version**: 1.1.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21

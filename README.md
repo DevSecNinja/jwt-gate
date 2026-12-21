@@ -83,24 +83,31 @@ sequenceDiagram
 
 ## Configuration
 
-A JSON file, `/config/jwt-gate.json` by default (`-config`). `${VAR}`
-references are expanded from the environment first. Unknown fields and data
-after the JSON object are rejected, and the server refuses to start on any
-invalid value.
+A JSON file, `/config/jwt-gate.json` by default (`-config`). Unknown fields
+and data after the JSON object are rejected. After parsing, `${VAR}` in any
+string value is replaced from the environment, and an unset variable is an
+error; a bare `$VAR` is left as it is. The server refuses to start on any
+invalid value, and `jwt-gate check-config -config <file>` runs the same
+checks without starting it.
 
-| Field                              | Required | Meaning                                                                                                                                                             |
-| ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `issuer`                           | yes      | Exact `iss` value and discovery base, `https` only                                                                                                                  |
-| `jwks_url`                         | no       | JWKS URL instead of discovery                                                                                                                                       |
-| `algorithms`                       | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
-| `leeway`                           | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
-| `max_token_lifetime`               | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                  |
-| `jwks_max_staleness`               | no       | How long the last good keys stay in use when refreshes fail; default `1h`, between `15m` and `24h`                                                                  |
-| `routes.<name>.resource`           | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
-| `routes.<name>.scope`              | yes      | One scope the token must carry                                                                                                                                      |
-| `routes.<name>.resource_name`      | no       | Name in the metadata                                                                                                                                                |
-| `routes.<name>.allowed_clients`    | no       | `client_id` values allowed on the route; any client when absent                                                                                                     |
-| `routes.<name>.upstream_token_env` | no       | Environment variable with the upstream token (at least 32 characters). On success the gate returns it as `Authorization: Bearer <token>`                            |
+| Field                               | Required | Meaning                                                                                                                                                             |
+| ----------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issuer`                            | yes      | Exact `iss` value and discovery base, `https` only                                                                                                                  |
+| `jwks_url`                          | no       | JWKS URL instead of discovery                                                                                                                                       |
+| `algorithms`                        | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
+| `leeway`                            | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
+| `max_token_lifetime`                | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                  |
+| `jwks_max_staleness`                | no       | How long the last good keys stay in use when refreshes fail; default `1h`, between `15m` and `24h`                                                                  |
+| `routes.<name>.resource`            | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
+| `routes.<name>.scope`               | yes      | One scope the token must carry                                                                                                                                      |
+| `routes.<name>.resource_name`       | no       | Name in the metadata                                                                                                                                                |
+| `routes.<name>.allowed_clients`     | no       | `client_id` values allowed on the route; any client when absent                                                                                                     |
+| `routes.<name>.upstream_token_file` | one of   | Absolute path of a file (a Docker secret) with the upstream token; one trailing newline is trimmed                                                                  |
+| `routes.<name>.upstream_token_env`  | one of   | Environment variable with the upstream token                                                                                                                        |
+
+Every route needs exactly one upstream token source: the gate never passes
+the client's token through. The token must have at least 32 visible ASCII
+characters. On success the gate returns it as `Authorization: Bearer <token>`.
 
 Route names are lowercase letters, digits and dashes. See
 [`examples/jwt-gate.json`](examples/jwt-gate.json).
@@ -130,18 +137,17 @@ http:
       service: jwt-gate
 ```
 
-When a route has no `upstream_token_env`, the gate returns no `Authorization`
-header. Traefik removes every header listed in `authResponseHeaders` before it
-copies them from the auth response, so for such a route leave `Authorization`
-out of `authResponseHeaders` if the upstream should still receive the
-client's JWT.
+Always list `Authorization` in `authResponseHeaders`. Traefik removes every
+listed header from the forwarded request before it copies the gate's values,
+so the upstream receives the upstream token and never the client's JWT.
 
 ## Running
 
 ```sh
 docker run --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v ./jwt-gate.json:/config/jwt-gate.json:ro \
-    -e DOMAINNAME=example.com -e MY_API_TOKEN \
+    -v ./secrets/my_api_token:/run/secrets/my_api_token:ro \
+    -e DOMAINNAME=example.com \
     ghcr.io/devsecninja/jwt-gate:<YYYY.MM.DD>@sha256:<digest>
 ```
 
@@ -164,9 +170,16 @@ gh attestation verify oci://ghcr.io/devsecninja/jwt-gate@sha256:<digest> --owner
 ## Development
 
 ```sh
-go test -race ./...
-go vet ./...
+mise exec -- go test -race ./...
+mise exec -- golangci-lint run
+mise exec -- go test -run 'Threats/T[0-9]+' -v ./...   # threat-model tests
+mise exec -- go test -run '^$' -bench Verify ./internal/gate/   # one decision with a cached key
 ```
+
+The specification, plan and threat model are in
+[`specs/001-jwt-gate-first-version`](specs/001-jwt-gate-first-version).
+Every threat in the threat model has a test named after its ID, and
+`TestThreatModelCoverage` fails when one is missing.
 
 ## License
 
