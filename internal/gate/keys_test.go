@@ -1,12 +1,14 @@
 package gate
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -192,6 +194,62 @@ func TestKeyRefreshThreats(t *testing.T) {
 		rec := do(g, "/verify/metrics", bearer(tok))
 		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" || rec.Header().Get("WWW-Authenticate") != "" {
 			t.Fatalf("status %d, headers %v", rec.Code, rec.Header())
+		}
+	})
+
+	t.Run("T26_periodic_refresh_lifecycle", func(t *testing.T) {
+		_, keyJWK := rsaKeyJWK(t, 2048, map[string]any{"kid": "good"})
+		var failing atomic.Bool
+		var fetches atomic.Int64
+		srv := jwksServer(t, func(w http.ResponseWriter) {
+			fetches.Add(1)
+			if failing.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			keysJSON(keyJWK)(w)
+		})
+		g := New(testConfig(t, srv.URL), discard(), srv.Client())
+		d := Duration(200 * time.Millisecond) // refresh every 100 ms
+		g.cfg.JWKSMaxStaleness = &d
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errc := make(chan error, 1)
+		go func() { errc <- g.Run(ctx) }()
+		waitFor := func(what string, cond func() bool) {
+			t.Helper()
+			for deadline := time.Now().Add(3 * time.Second); !cond(); {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %s", what)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		waitFor("the first load", func() bool { return g.currentKeys() != nil })
+		first := g.keys.Load()
+		waitFor("a periodic replacement", func() bool { return g.keys.Load() != first })
+
+		failing.Store(true)
+		waitFor("the keys to go stale", func() bool { return g.currentKeys() == nil })
+		if rec := do(g, "/readyz", nil); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("readyz while refreshes fail: %d", rec.Code)
+		}
+		failing.Store(false)
+		waitFor("recovery after failed refreshes", func() bool { return g.currentKeys() != nil })
+
+		cancel()
+		select {
+		case err := <-errc:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run returned %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Run did not stop after cancellation")
+		}
+		stopped := fetches.Load()
+		time.Sleep(300 * time.Millisecond)
+		if fetches.Load() != stopped {
+			t.Fatal("refreshes continued after cancellation")
 		}
 	})
 

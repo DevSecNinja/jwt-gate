@@ -287,22 +287,23 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 	return errors.Join(errs...)
 }
 
-// loadUpstreamToken reads the route's upstream token. Errors name the source,
-// never the value.
+// loadUpstreamToken reads the route's upstream token. Errors name the field,
+// never its value: after ${VAR} expansion a path or variable name could hold
+// the token itself.
 func (r *Route) loadUpstreamToken(lookup func(string) (string, bool)) error {
 	var source string
 	switch {
 	case r.UpstreamTokenFile != "" && r.UpstreamTokenEnv != "":
 		return errors.New("set upstream_token_file or upstream_token_env, not both")
 	case r.UpstreamTokenEnv != "":
-		source = "environment variable " + r.UpstreamTokenEnv
+		source = "upstream_token_env"
 		v, ok := lookup(r.UpstreamTokenEnv)
 		if !ok {
-			return fmt.Errorf("%s is not set", source)
+			return errors.New("upstream_token_env names a variable that is not set")
 		}
 		r.upstreamToken = v
 	case r.UpstreamTokenFile != "":
-		source = "file " + r.UpstreamTokenFile
+		source = "upstream_token_file"
 		v, err := readTokenFile(r.UpstreamTokenFile)
 		if err != nil {
 			return fmt.Errorf("%s: %w", source, err)
