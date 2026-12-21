@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -310,10 +309,8 @@ func hasScope(claims jwt.MapClaims, want string) bool {
 func (g *Gate) metadata(w http.ResponseWriter, r *http.Request) {
 	// Resources are validated to a canonical form: lowercase host, no port,
 	// unescaped path. A request for any other form matches nothing.
-	host := strings.ToLower(r.Host)
-	if h, _, err := net.SplitHostPort(host); err == nil && strings.HasSuffix(host, ":443") {
-		host = h
-	}
+	// Only the default port is dropped; IPv6 brackets stay.
+	host := strings.TrimSuffix(strings.ToLower(r.Host), ":443")
 	resource := (&url.URL{Scheme: "https", Host: host, Path: "/" + r.PathValue("rest")}).String()
 	resource = strings.TrimSuffix(resource, "/")
 	for _, route := range g.cfg.Routes {
