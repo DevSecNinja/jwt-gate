@@ -34,9 +34,14 @@ sequenceDiagram
 
 - **Signature:** keys come from the issuer's JWKS, found through
   `<issuer>/.well-known/openid-configuration` (or `jwks_url`). The keys are
-  refreshed every 15 minutes, and a token with an unknown key ID triggers
-  one refetch, at most once a minute. Redirects are never followed, and
-  keys marked `use: enc` are ignored.
+  refreshed every 15 minutes (or at half of `jwks_max_staleness` when that is
+  sooner), and a token with an unknown key ID triggers
+  one refetch, at most once a minute; requests that arrive meanwhile
+  wait for it, at most 5 seconds. Redirects are never followed and responses are capped at 1 MiB.
+  Only signing keys with a `kid`, an allowed `alg` and a matching key type
+  are used (RSA of at least 2048 bits); keys sharing a `kid` are dropped.
+  When refreshes keep failing, the last good keys stay in use until they
+  are older than `jwks_max_staleness`.
 - **Token type:** only [RFC 9068](https://www.rfc-editor.org/rfc/rfc9068)
   access tokens: the header must have `typ` `at+jwt` and a `kid`, and
   `crit`, `jwk`, `jku`, `x5u` and `x5c` headers are refused, so an ID token
@@ -69,12 +74,12 @@ sequenceDiagram
 
 ## Endpoints
 
-| Path                                               | Purpose                                                                                                                                                            |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 403 for a forwarded host or scheme that does not fit, 404 for an unknown route, 503 before keys load |
-| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route. Sent with `Access-Control-Allow-Origin: *`                 |
-| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                                                                        |
-| `GET /readyz`                                      | 200 once signing keys are loaded                                                                                                                                   |
+| Path                                               | Purpose                                                                                                                                                                           |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 403 for a forwarded host or scheme that does not fit, 404 for an unknown route, 503 while keys are missing or stale |
+| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route. Sent with `Access-Control-Allow-Origin: *`                                |
+| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                                                                                       |
+| `GET /readyz`                                      | 200 while signing keys are loaded and not older than `jwks_max_staleness`                                                                                                         |
 
 ## Configuration
 
@@ -90,6 +95,7 @@ invalid value.
 | `algorithms`                       | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
 | `leeway`                           | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
 | `max_token_lifetime`               | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                  |
+| `jwks_max_staleness`               | no       | How long the last good keys stay in use when refreshes fail; default `1h`, between `15m` and `24h`                                                                  |
 | `routes.<name>.resource`           | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
 | `routes.<name>.scope`              | yes      | One scope the token must carry                                                                                                                                      |
 | `routes.<name>.resource_name`      | no       | Name in the metadata                                                                                                                                                |

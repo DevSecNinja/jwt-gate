@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/MicahParks/keyfunc/v3"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -61,7 +60,7 @@ func checkHeader(h map[string]any) error {
 
 // validate verifies a token for a route and returns its claims. Claims of a
 // token that fails here are not trusted.
-func (g *Gate) validate(raw string, route *Route, kf keyfunc.Keyfunc) (jwt.MapClaims, error) {
+func (g *Gate) validate(raw string, route *Route, keyFor jwt.Keyfunc) (jwt.MapClaims, error) {
 	claims := jwt.MapClaims{}
 	parser := jwt.NewParser(
 		jwt.WithValidMethods(g.cfg.Algorithms),
@@ -76,7 +75,7 @@ func (g *Gate) validate(raw string, route *Route, kf keyfunc.Keyfunc) (jwt.MapCl
 		if err := checkHeader(t.Header); err != nil {
 			return nil, err
 		}
-		return kf.Keyfunc(t)
+		return keyFor(t)
 	})
 	if err != nil {
 		return nil, err

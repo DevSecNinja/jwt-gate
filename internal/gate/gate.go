@@ -3,7 +3,6 @@
 package gate
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,32 +11,31 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/MicahParks/jwkset"
-	"github.com/MicahParks/keyfunc/v3"
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/time/rate"
 )
 
-const (
-	discoveryPath      = "/.well-known/openid-configuration"
-	metadataPathPrefix = "/.well-known/oauth-protected-resource"
-	httpTimeout        = 10 * time.Second
-	jwksRefresh        = 15 * time.Minute
-	unknownKIDRefresh  = time.Minute
-	startupRetryMax    = time.Minute
-)
+const metadataPathPrefix = "/.well-known/oauth-protected-resource"
 
 // Gate is the HTTP handler. Create it with New and start key loading with Run.
 type Gate struct {
-	cfg    *Config
-	log    *slog.Logger
-	client *http.Client
-	keys   atomic.Pointer[keyfunc.Keyfunc]
-	store  atomic.Pointer[jwkset.Storage]
-	mux    *http.ServeMux
+	cfg        *Config
+	log        *slog.Logger
+	client     *http.Client
+	keys       atomic.Pointer[keySet]
+	refreshSem chan struct{}
+	unknownKID *rate.Limiter
+	kidMu      sync.Mutex
+	kidDone    chan struct{}
+	// foregroundWait bounds how long a request waits for an unknown-kid
+	// refresh, well inside the server's write timeout.
+	foregroundWait time.Duration
+	now            func() time.Time
+	mux            *http.ServeMux
 }
 
 // New returns a Gate for a validated configuration. client is used for the
@@ -50,7 +48,11 @@ func New(cfg *Config, log *slog.Logger, client *http.Client) *Gate {
 		c = *client
 	}
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	g := &Gate{cfg: cfg, log: log, client: &c, mux: http.NewServeMux()}
+	g := &Gate{
+		cfg: cfg, log: log, client: &c, mux: http.NewServeMux(), now: time.Now,
+		unknownKID: rate.NewLimiter(rate.Every(unknownKIDRefresh), 1),
+		refreshSem: make(chan struct{}, 1), foregroundWait: foregroundWait,
+	}
 	g.mux.HandleFunc("GET /healthz", g.healthz)
 	g.mux.HandleFunc("GET /readyz", g.readyz)
 	g.mux.HandleFunc("/verify/{route}", g.verify)
@@ -66,131 +68,20 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mux.ServeHTTP(w, r)
 }
 
-// Run discovers the JWKS URL and loads the keys, retrying until it succeeds
-// or ctx ends. Until then every verification fails with 503.
-func (g *Gate) Run(ctx context.Context) error {
-	wait := time.Second
-	for {
-		err := g.loadKeys(ctx)
-		if err == nil {
-			g.log.Info("signing keys loaded", "issuer", g.cfg.Issuer)
-			return nil
-		}
-		g.log.Error("loading signing keys failed; retrying", "error", err, "retry_in", wait.String())
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(wait):
-		}
-		wait = min(wait*2, startupRetryMax)
-	}
-}
-
-// loadKeys makes one attempt. Its refresh goroutines run on a child context
-// that is cancelled when the attempt fails, so failed retries leave nothing
-// behind.
-func (g *Gate) loadKeys(ctx context.Context) (err error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer func() {
-		if err != nil {
-			cancel()
-		}
-	}()
-	jwksURL := g.cfg.JWKSURL
-	if jwksURL == "" {
-		if jwksURL, err = g.discover(ctx); err != nil {
-			return err
-		}
-	}
-	storage, err := jwkset.NewStorageFromHTTP(jwksURL, jwkset.HTTPClientStorageOptions{
-		Client:          g.client,
-		Ctx:             ctx,
-		HTTPTimeout:     httpTimeout,
-		RefreshInterval: jwksRefresh,
-		RefreshErrorHandler: func(_ context.Context, err error) {
-			g.log.Warn("refreshing signing keys failed", "error", err)
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("jwks %s: %w", jwksURL, err)
-	}
-	// A token signed with a new key ID triggers one refetch, at most once a
-	// minute, so a key rotation does not wait for the periodic refresh.
-	// RateLimitWaitMax bounds the limiter wait and that refetch together, so
-	// it covers the HTTP timeout.
-	store, err := jwkset.NewHTTPClient(jwkset.HTTPClientOptions{
-		HTTPURLs:          map[string]jwkset.Storage{jwksURL: storage},
-		RefreshUnknownKID: rate.NewLimiter(rate.Every(unknownKIDRefresh), 1),
-		RateLimitWaitMax:  httpTimeout + time.Second,
-	})
-	if err != nil {
-		return fmt.Errorf("jwks client: %w", err)
-	}
-	keys, err := store.KeyReadAll(ctx)
-	if err != nil {
-		return fmt.Errorf("jwks %s: %w", jwksURL, err)
-	}
-	if len(keys) == 0 {
-		return fmt.Errorf("jwks %s holds no keys", jwksURL)
-	}
-	// Without a whitelist keyfunc ignores "use", so an encryption key could
-	// verify tokens. Signing keys and keys without "use" are allowed.
-	kf, err := keyfunc.New(keyfunc.Options{Ctx: ctx, Storage: store, UseWhitelist: []jwkset.USE{jwkset.UseSig, ""}})
-	if err != nil {
-		return fmt.Errorf("keyfunc: %w", err)
-	}
-	s := store
-	g.store.Store(&s)
-	g.keys.Store(&kf)
-	return nil
-}
-
-func (g *Gate) discover(ctx context.Context) (string, error) {
-	endpoint := strings.TrimSuffix(g.cfg.Issuer, "/") + discoveryPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("discovery: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("discovery %s: status %d", endpoint, resp.StatusCode)
-	}
-	var doc struct {
-		Issuer  string `json:"issuer"`
-		JWKSURI string `json:"jwks_uri"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 1<<20)).Decode(&doc); err != nil {
-		return "", fmt.Errorf("discovery %s: %w", endpoint, err)
-	}
-	if doc.Issuer != g.cfg.Issuer {
-		return "", fmt.Errorf("discovery %s: issuer %q does not match %q", endpoint, doc.Issuer, g.cfg.Issuer)
-	}
-	if err := checkURL("jwks_uri", doc.JWKSURI, g.cfg.AllowHTTPIssuer); err != nil {
-		return "", fmt.Errorf("discovery %s: %w", endpoint, err)
-	}
-	return doc.JWKSURI, nil
-}
-
 func (g *Gate) healthz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = w.Write([]byte("ok\n"))
 }
 
-// readyz reports 200 once signing keys are loaded and still present.
-func (g *Gate) readyz(w http.ResponseWriter, r *http.Request) {
+// readyz reports 200 while the signing keys are loaded and not too stale.
+func (g *Gate) readyz(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	if s := g.store.Load(); s != nil {
-		if keys, err := (*s).KeyReadAll(r.Context()); err == nil && len(keys) > 0 {
-			_, _ = w.Write([]byte("ready\n"))
-			return
-		}
+	if g.currentKeys() == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("signing keys not loaded or stale\n"))
+		return
 	}
-	w.WriteHeader(http.StatusServiceUnavailable)
-	_, _ = w.Write([]byte("signing keys not loaded\n"))
+	_, _ = w.Write([]byte("ready\n"))
 }
 
 // verify is the ForwardAuth endpoint. Traefik forwards the original request
@@ -207,9 +98,9 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, r, name, nil, http.StatusForbidden, "", err.Error(), nil)
 		return
 	}
-	kf := g.keys.Load()
-	if kf == nil {
-		g.deny(w, r, name, nil, http.StatusServiceUnavailable, "", "signing keys not loaded", nil)
+	ks := g.currentKeys()
+	if ks == nil {
+		g.deny(w, r, name, nil, http.StatusServiceUnavailable, "", "signing keys not loaded or stale", nil)
 		return
 	}
 	raw, err := bearerToken(r.Header.Values("Authorization"))
@@ -221,7 +112,13 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		g.deny(w, r, name, route, http.StatusUnauthorized, "invalid_request", err.Error(), nil)
 		return
 	}
-	claims, err := g.validate(raw, route, *kf)
+	claims, err := g.validate(raw, route, g.keyFor(ks))
+	if errors.Is(err, errKeysUnavailable) {
+		// The keys went stale while this request waited for a refresh: an
+		// outage, not a bad token, so no challenge.
+		g.deny(w, r, name, nil, http.StatusServiceUnavailable, "", err.Error(), nil)
+		return
+	}
 	if err != nil {
 		// Claims of a token that failed verification are not trusted or logged.
 		g.deny(w, r, name, route, http.StatusUnauthorized, "invalid_token", "invalid token: "+err.Error(), nil)

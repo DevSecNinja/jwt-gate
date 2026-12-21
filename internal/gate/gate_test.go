@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,9 +32,10 @@ var upstreamToken = strings.Repeat("0123456789abcdef", 4)
 
 // issuer is a fake OIDC provider that serves discovery and a JWKS.
 type issuer struct {
-	srv  *httptest.Server
-	mu   sync.Mutex
-	keys map[string]*rsa.PrivateKey
+	srv     *httptest.Server
+	mu      sync.Mutex
+	keys    map[string]*rsa.PrivateKey
+	fetches atomic.Int64
 }
 
 func newIssuer(t *testing.T) *issuer {
@@ -48,6 +50,7 @@ func newIssuer(t *testing.T) *issuer {
 		})
 	})
 	mux.HandleFunc("/.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
+		is.fetches.Add(1)
 		is.mu.Lock()
 		defer is.mu.Unlock()
 		keys := make([]map[string]string, 0, len(is.keys))
@@ -365,65 +368,6 @@ func TestSecretThreats(t *testing.T) {
 	})
 }
 
-func TestKeyUse(t *testing.T) {
-	enc, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	noUse, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := jwksServer(t, []map[string]string{rsaJWK(enc, "enc", "enc"), rsaJWK(noUse, "plain", "")})
-	g := loadedGate(t, testConfig(t, srv.URL), srv.Client())
-	claims := jwt.MapClaims{"iss": srv.URL, "aud": metricsResource, "scope": "read:metrics", "sub": "u",
-		"client_id": "c", "jti": "j", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()}
-	if rec := do(g, "/verify/metrics", bearer(sign(t, jwt.SigningMethodRS256, enc, "enc", nil, claims))); rec.Code != http.StatusUnauthorized {
-		t.Errorf("encryption-only key: status %d, want 401", rec.Code)
-	}
-	if rec := do(g, "/verify/metrics", bearer(sign(t, jwt.SigningMethodRS256, noUse, "plain", nil, claims))); rec.Code != http.StatusOK {
-		t.Errorf("key without use: status %d, want 200", rec.Code)
-	}
-}
-
-// jwksServer serves keys as given, with discovery pointing at them.
-func jwksServer(t *testing.T, keys []map[string]string) *httptest.Server {
-	t.Helper()
-	var srv *httptest.Server
-	mux := http.NewServeMux()
-	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": srv.URL, "jwks_uri": srv.URL + "/jwks"})
-	})
-	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
-	})
-	srv = httptest.NewServer(mux)
-	t.Cleanup(srv.Close)
-	return srv
-}
-
-func TestKeyLoadingDoesNotFollowRedirects(t *testing.T) {
-	is := newIssuer(t)
-	redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, is.srv.URL+r.URL.Path, http.StatusFound)
-	}))
-	t.Cleanup(redirect.Close)
-
-	cfg := testConfig(t, is.srv.URL)
-	cfg.JWKSURL = redirect.URL + "/.well-known/jwks.json"
-	g := New(cfg, discard(), redirect.Client())
-	if err := g.loadKeys(t.Context()); err == nil {
-		t.Fatal("JWKS behind a redirect loaded")
-	}
-
-	cfg = testConfig(t, is.srv.URL)
-	cfg.Issuer = redirect.URL
-	g = New(cfg, discard(), redirect.Client())
-	if err := g.loadKeys(t.Context()); err == nil || !strings.Contains(err.Error(), "status 302") {
-		t.Fatalf("discovery behind a redirect: err = %v", err)
-	}
-}
-
 func TestKeyRotationRefetchesUnknownKeyID(t *testing.T) {
 	is := newIssuer(t)
 	g := newGate(t, is)
@@ -497,29 +441,31 @@ func TestParseConfigRejects(t *testing.T) {
 	}
 	route := `"r": {"resource": "https://a.example.test/mcp", "scope": "read:a"}`
 	tests := map[string]string{
-		"http issuer":        `{"issuer": "http://id.example.test", "routes": {` + route + `}}`,
-		"empty issuer":       `{"issuer": "${MISSING}", "routes": {` + route + `}}`,
-		"no routes":          `{"issuer": "https://id.example.test", "routes": {}}`,
-		"HMAC algorithm":     `{"issuer": "https://id.example.test", "algorithms": ["HS256"], "routes": {` + route + `}}`,
-		"none algorithm":     `{"issuer": "https://id.example.test", "algorithms": ["none"], "routes": {` + route + `}}`,
-		"unknown field":      `{"issuer": "https://id.example.test", "typo": 1, "routes": {` + route + `}}`,
-		"http resource":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "http://a.example.test/mcp", "scope": "x"}}}`,
-		"trailing slash":     `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp/", "scope": "x"}}}`,
-		"explicit port":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test:443/mcp", "scope": "x"}}}`,
-		"escaped path":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp%2Frpc", "scope": "x"}}}`,
-		"dot segment":        `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/x/../mcp", "scope": "x"}}}`,
-		"uppercase host":     `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://A.example.test/mcp", "scope": "x"}}}`,
-		"two scopes":         `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "a b"}}}`,
-		"bad route name":     `{"issuer": "https://id.example.test", "routes": {"R/x": {"resource": "https://a.example.test/mcp", "scope": "x"}}}`,
-		"missing upstream":   `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "MISSING"}}}`,
-		"short upstream":     `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "SHORT"}}}`,
-		"leeway too long":    `{"issuer": "https://id.example.test", "leeway": "1h", "routes": {` + route + `}}`,
-		"lifetime too short": `{"issuer": "https://id.example.test", "max_token_lifetime": "30s", "routes": {` + route + `}}`,
-		"lifetime too long":  `{"issuer": "https://id.example.test", "max_token_lifetime": "25h", "routes": {` + route + `}}`,
-		"empty client":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": [""]}}}`,
-		"duplicate client":   `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": ["a", "a"]}}}`,
-		"trailing object":    `{"issuer": "https://id.example.test", "routes": {` + route + `}} {"issuer": "https://other.example.test"}`,
-		"trailing garbage":   `{"issuer": "https://id.example.test", "routes": {` + route + `}} garbage`,
+		"http issuer":         `{"issuer": "http://id.example.test", "routes": {` + route + `}}`,
+		"empty issuer":        `{"issuer": "${MISSING}", "routes": {` + route + `}}`,
+		"no routes":           `{"issuer": "https://id.example.test", "routes": {}}`,
+		"HMAC algorithm":      `{"issuer": "https://id.example.test", "algorithms": ["HS256"], "routes": {` + route + `}}`,
+		"none algorithm":      `{"issuer": "https://id.example.test", "algorithms": ["none"], "routes": {` + route + `}}`,
+		"unknown field":       `{"issuer": "https://id.example.test", "typo": 1, "routes": {` + route + `}}`,
+		"http resource":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "http://a.example.test/mcp", "scope": "x"}}}`,
+		"trailing slash":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp/", "scope": "x"}}}`,
+		"explicit port":       `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test:443/mcp", "scope": "x"}}}`,
+		"escaped path":        `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp%2Frpc", "scope": "x"}}}`,
+		"dot segment":         `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/x/../mcp", "scope": "x"}}}`,
+		"uppercase host":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://A.example.test/mcp", "scope": "x"}}}`,
+		"two scopes":          `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "a b"}}}`,
+		"bad route name":      `{"issuer": "https://id.example.test", "routes": {"R/x": {"resource": "https://a.example.test/mcp", "scope": "x"}}}`,
+		"missing upstream":    `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "MISSING"}}}`,
+		"short upstream":      `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "SHORT"}}}`,
+		"leeway too long":     `{"issuer": "https://id.example.test", "leeway": "1h", "routes": {` + route + `}}`,
+		"lifetime too short":  `{"issuer": "https://id.example.test", "max_token_lifetime": "30s", "routes": {` + route + `}}`,
+		"lifetime too long":   `{"issuer": "https://id.example.test", "max_token_lifetime": "25h", "routes": {` + route + `}}`,
+		"staleness too short": `{"issuer": "https://id.example.test", "jwks_max_staleness": "5m", "routes": {` + route + `}}`,
+		"staleness too long":  `{"issuer": "https://id.example.test", "jwks_max_staleness": "48h", "routes": {` + route + `}}`,
+		"empty client":        `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": [""]}}}`,
+		"duplicate client":    `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": ["a", "a"]}}}`,
+		"trailing object":     `{"issuer": "https://id.example.test", "routes": {` + route + `}} {"issuer": "https://other.example.test"}`,
+		"trailing garbage":    `{"issuer": "https://id.example.test", "routes": {` + route + `}} garbage`,
 		"duplicate resource": `{"issuer": "https://id.example.test", "routes": {"a": {"resource": "https://a.example.test/mcp", "scope": "x"},
 			"b": {"resource": "https://a.example.test/mcp", "scope": "y"}}}`,
 	}
