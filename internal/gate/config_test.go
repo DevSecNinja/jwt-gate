@@ -41,7 +41,7 @@ func TestConfigThreats(t *testing.T) {
 	}
 	big := write("big", strings.Repeat("a", maxUpstreamFileSize+1))
 	spaced := write("spaced", secret+" tail")
-	env := map[string]string{"UP": upstreamToken, "CRLF": secret + "\r\n", "SHORT": "short", "SPACE": secret + " x", "UTF8": secret + "é"}
+	env := map[string]string{"UP": upstreamToken, "EMPTY": "", "SECRET": secret, "CRLF": secret + "\r\n", "SHORT": "short", "SPACE": secret + " x", "UTF8": secret + "é"}
 
 	tests := []struct {
 		name, raw, want string
@@ -65,6 +65,9 @@ func TestConfigThreats(t *testing.T) {
 		{"T44_hmac_algorithm", cfgWith(`"algorithms": ["HS256"]`, ""), "not allowed"},
 		{"T44_none_algorithm", cfgWith(`"algorithms": ["none"]`, ""), "not allowed"},
 		{"T44_bad_duration", cfgWith(`"leeway": "30 seconds"`, ""), "must be a duration"},
+		{"T44_empty_duration", cfgWith(`"leeway": ""`, ""), "leeway must be a duration"},
+		{"T44_duration_from_empty_variable", cfgWith(`"max_token_lifetime": "${EMPTY}"`, ""), "max_token_lifetime must be a duration"},
+		{"T39_secret_in_duration_not_in_error", cfgWith(`"jwks_max_staleness": "${SECRET}"`, ""), "jwks_max_staleness must be a duration"},
 		{"T44_duration_from_unset_variable", cfgWith(`"leeway": "${UNSET}"`, ""), "UNSET is not set"},
 		{"T44_leeway_too_long", cfgWith(`"leeway": "1h"`, ""), "leeway"},
 		{"T44_lifetime_too_short", cfgWith(`"max_token_lifetime": "30s"`, ""), "max_token_lifetime"},

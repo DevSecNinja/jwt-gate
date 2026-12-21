@@ -36,8 +36,8 @@ sequenceDiagram
   `<issuer>/.well-known/openid-configuration` (or `jwks_url`). The keys are
   refreshed every 15 minutes (or at half of `jwks_max_staleness` when that is
   sooner), and a token with an unknown key ID triggers
-  one refetch, at most once a minute; requests that arrive meanwhile wait
-  for it. Redirects are never followed and responses are capped at 1 MiB.
+  one refetch, at most once a minute; requests that arrive meanwhile
+  wait for it, at most 5 seconds. Redirects are never followed and responses are capped at 1 MiB.
   Only signing keys with a `kid`, an allowed `alg` and a matching key type
   are used (RSA of at least 2048 bits); keys sharing a `kid` are dropped.
   When refreshes keep failing, the last good keys stay in use until they

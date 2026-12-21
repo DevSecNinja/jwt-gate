@@ -35,9 +35,11 @@ type Config struct {
 	JWKSMaxStaleness *Duration `json:"-"`
 	// The duration fields are read as strings and parsed after ${VAR}
 	// expansion, so a duration can come from a variable.
-	LeewayRaw           string `json:"leeway,omitempty"`
-	MaxTokenLifetimeRaw string `json:"max_token_lifetime,omitempty"`
-	JWKSMaxStalenessRaw string `json:"jwks_max_staleness,omitempty"`
+	// A nil field was omitted and takes its default; a present but empty
+	// one is an error.
+	LeewayRaw           *string `json:"leeway,omitempty"`
+	MaxTokenLifetimeRaw *string `json:"max_token_lifetime,omitempty"`
+	JWKSMaxStalenessRaw *string `json:"jwks_max_staleness,omitempty"`
 	// AllowHTTPIssuer permits a plain-HTTP issuer and JWKS URL. Tests only.
 	AllowHTTPIssuer bool `json:"allow_http_issuer,omitempty"`
 	// Routes maps a route name, used in /verify/<name>, to its rules.
@@ -69,16 +71,16 @@ type Route struct {
 // Duration is a time.Duration that reads Go duration strings from JSON.
 type Duration time.Duration
 
-// parseDuration parses a Go duration string; an empty string keeps the
-// default.
-func parseDuration(field, raw string, def time.Duration) (*Duration, error) {
+// parseDuration parses a Go duration string; nil keeps the default. Errors
+// never include the value, which may have come from a secret variable.
+func parseDuration(field string, raw *string, def time.Duration) (*Duration, error) {
 	d := Duration(def)
-	if raw == "" {
+	if raw == nil {
 		return &d, nil
 	}
-	v, err := time.ParseDuration(raw)
+	v, err := time.ParseDuration(*raw)
 	if err != nil {
-		return &d, fmt.Errorf("%s must be a duration such as \"30s\": %w", field, err)
+		return &d, fmt.Errorf("%s must be a duration such as \"30s\"", field)
 	}
 	d = Duration(v)
 	return &d, nil
@@ -152,11 +154,16 @@ func (c *Config) expand(lookup func(string) (string, bool)) error {
 		errs = append(errs, err)
 		*s = v
 	}
+	exOpt := func(field string, s *string) {
+		if s != nil {
+			ex(field, s)
+		}
+	}
 	ex("issuer", &c.Issuer)
 	ex("jwks_url", &c.JWKSURL)
-	ex("leeway", &c.LeewayRaw)
-	ex("max_token_lifetime", &c.MaxTokenLifetimeRaw)
-	ex("jwks_max_staleness", &c.JWKSMaxStalenessRaw)
+	exOpt("leeway", c.LeewayRaw)
+	exOpt("max_token_lifetime", c.MaxTokenLifetimeRaw)
+	exOpt("jwks_max_staleness", c.JWKSMaxStalenessRaw)
 	for i := range c.Algorithms {
 		ex("algorithms", &c.Algorithms[i])
 	}
@@ -220,7 +227,7 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 	}
 	for _, f := range []struct {
 		name string
-		raw  string
+		raw  *string
 		def  time.Duration
 		dst  **Duration
 	}{

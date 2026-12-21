@@ -27,12 +27,15 @@ type Gate struct {
 	log        *slog.Logger
 	client     *http.Client
 	keys       atomic.Pointer[keySet]
-	refreshMu  sync.Mutex
+	refreshSem chan struct{}
 	unknownKID *rate.Limiter
 	kidMu      sync.Mutex
 	kidDone    chan struct{}
-	now        func() time.Time
-	mux        *http.ServeMux
+	// foregroundWait bounds how long a request waits for an unknown-kid
+	// refresh, well inside the server's write timeout.
+	foregroundWait time.Duration
+	now            func() time.Time
+	mux            *http.ServeMux
 }
 
 // New returns a Gate for a validated configuration. client is used for the
@@ -48,6 +51,7 @@ func New(cfg *Config, log *slog.Logger, client *http.Client) *Gate {
 	g := &Gate{
 		cfg: cfg, log: log, client: &c, mux: http.NewServeMux(), now: time.Now,
 		unknownKID: rate.NewLimiter(rate.Every(unknownKIDRefresh), 1),
+		refreshSem: make(chan struct{}, 1), foregroundWait: foregroundWait,
 	}
 	g.mux.HandleFunc("GET /healthz", g.healthz)
 	g.mux.HandleFunc("GET /readyz", g.readyz)
@@ -109,6 +113,12 @@ func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claims, err := g.validate(raw, route, g.keyFor(ks))
+	if errors.Is(err, errKeysUnavailable) {
+		// The keys went stale while this request waited for a refresh: an
+		// outage, not a bad token, so no challenge.
+		g.deny(w, r, name, nil, http.StatusServiceUnavailable, "", err.Error(), nil)
+		return
+	}
 	if err != nil {
 		// Claims of a token that failed verification are not trusted or logged.
 		g.deny(w, r, name, route, http.StatusUnauthorized, "invalid_token", "invalid token: "+err.Error(), nil)
