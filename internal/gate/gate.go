@@ -269,7 +269,9 @@ func (g *Gate) deny(w http.ResponseWriter, r *http.Request, name string, route *
 // because only Traefik sets them.
 func checkForwarded(h http.Header, route *Route) error {
 	if hosts := h.Values("X-Forwarded-Host"); len(hosts) > 0 {
-		if len(hosts) > 1 {
+		// A comma means a coalesced list, whose first part could be read as
+		// the host and the rest as a port.
+		if len(hosts) > 1 || strings.Contains(hosts[0], ",") {
 			return errors.New("repeated X-Forwarded-Host")
 		}
 		if normalizeHost(hosts[0]) != route.host {
@@ -284,11 +286,14 @@ func checkForwarded(h http.Header, route *Route) error {
 	return nil
 }
 
-// normalizeHost lowercases a host and drops a port and a trailing dot.
+// normalizeHost lowercases a host and drops a port, IPv6 brackets and a
+// trailing dot, to compare it with url.URL.Hostname of the resource.
 func normalizeHost(host string) string {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
 	}
 	return strings.TrimSuffix(host, ".")
 }
@@ -299,10 +304,8 @@ func normalizeHost(host string) string {
 func (g *Gate) metadata(w http.ResponseWriter, r *http.Request) {
 	// Resources are validated to a canonical form: lowercase host, no port,
 	// unescaped path. A request for any other form matches nothing.
-	host := strings.ToLower(r.Host)
-	if h, _, err := net.SplitHostPort(host); err == nil && strings.HasSuffix(host, ":443") {
-		host = h
-	}
+	// Only the default port is dropped; IPv6 brackets stay.
+	host := strings.TrimSuffix(strings.ToLower(r.Host), ":443")
 	resource := (&url.URL{Scheme: "https", Host: host, Path: "/" + r.PathValue("rest")}).String()
 	resource = strings.TrimSuffix(resource, "/")
 	for _, route := range g.cfg.Routes {

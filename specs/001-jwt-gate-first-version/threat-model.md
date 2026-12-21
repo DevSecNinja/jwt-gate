@@ -35,15 +35,15 @@ itself do not apply; T30 to T36 cover what remains.
 
 ## Token confusion
 
-| ID  | Threat                                                        | Defence                                 | Result     |
-| --- | ------------------------------------------------------------- | --------------------------------------- | ---------- |
-| T14 | ID token from the same issuer used as an access token         | `typ` must be `at+jwt`; audience        | 401        |
-| T15 | Logout token (`logout+jwt`) or a token without `typ`          | `typ` check                             | 401        |
-| T16 | Token from another issuer or an issuer spelling variant       | Exact `iss` match; key from that issuer | 401        |
-| T17 | Logs token used on the metrics route (cross-resource)         | Per-route audience                      | 401        |
-| T18 | Audience that only shares a prefix with the resource URI      | Exact `aud` element match               | 401        |
-| T19 | Scope only as a substring, only in `scp`, or not a string     | Whole-value match on `scope`            | 403 or 401 |
-| T20 | Missing `sub` or `client_id`; client not allowed on the route | Required claims, `allowed_clients`      | 401        |
+| ID  | Threat                                                               | Defence                                 | Result     |
+| --- | -------------------------------------------------------------------- | --------------------------------------- | ---------- |
+| T14 | ID token from the same issuer used as an access token                | `typ` must be `at+jwt`; audience        | 401        |
+| T15 | Logout token (`logout+jwt`) or a token without `typ`                 | `typ` check                             | 401        |
+| T16 | Token from another issuer or an issuer spelling variant              | Exact `iss` match; key from that issuer | 401        |
+| T17 | Logs token used on the metrics route (cross-resource)                | Per-route audience                      | 401        |
+| T18 | Audience that only shares a prefix with the resource URI             | Exact `aud` element match               | 401        |
+| T19 | Scope only as a substring, only in `scp`, or not a string            | Whole-value match on `scope`            | 403 or 401 |
+| T20 | Missing `sub`, `client_id` or `jti`; client not allowed on the route | Required claims, `allowed_clients`      | 401        |
 
 ## Time and replay
 

@@ -41,7 +41,7 @@ lands.
 - [x] T011 [US2] Deny table: no token, Basic, two headers, garbage, wrong audience, cross-route, missing scope, expiry, no `exp`, `nbf`, future `iat`, wrong issuer, other issuer's key, `alg: none`, HMAC with the public key, ES256 not allowed, query and cookie tokens, unknown route, 503 before keys load (#2)
 - [x] T012 [US2] Review fixes with tests: no redirects for discovery and JWKS (T42), encryption-only keys unusable (T11), trailing config data rejected (T44), `Bearer 1*SP` accepted and tab rejected (T29) (#2)
 - [x] T013 [P] [US2] Tests T07, T08, T09, T12, T13, T14, T15, T20, T24, T25 in internal/gate/token_test.go (hardening 1)
-- [x] T014 [US2] JOSE header pre-checks (`typ`, `kid`, `crit`, embedded keys) and claim post-checks (`iat`, lifetime, `sub`, `client_id`, `allowed_clients`) in internal/gate/token.go; `max_token_lifetime` and `allowed_clients` in config.go (hardening 1)
+- [x] T014 [US2] JOSE header pre-checks (`typ`, `kid`, `crit`, embedded keys) and claim post-checks (`iat`, lifetime, `sub`, `client_id`, `jti`, `allowed_clients`) in internal/gate/token.go; `max_token_lifetime` and `allowed_clients` in config.go (hardening 1)
 - [x] T015 [US2] Tests T19 and scope read from `scope` only, as whole space-delimited values (hardening 1)
 - [x] T016 [P] [US2] Tests T31 to T36 and forwarded host and scheme checks in internal/gate/gate.go (hardening 1)
 - [x] T017 [US2] Name the existing deny tests after their threats (T01 to T06, T16 to T18, T21 to T23, T27, T28, T30, T37, T41) (hardening 1)
@@ -49,7 +49,7 @@ lands.
 - [ ] T019 [US2] Own key set fetcher in internal/gate/keys.go: no redirects, 1 MiB cap, filtering, memory store per refresh, staleness, shared unknown-`kid` refresh, `Retry-After` on 503 (hardening 2)
 - [ ] T020 [P] [US2] Config tests T39, T40, T44, T45: secrets absent from errors, bad upstream tokens, unset variables, missing upstream token (hardening 2)
 - [ ] T021 [US2] Config: expand `${VAR}` after decoding and fail on unset variables, `upstream_token_file`, mandatory upstream token, `jwks_max_staleness` (hardening 2)
-- [ ] T022 [US2] Amend the constitution: upstream tokens from the environment or a file (MINOR) (hardening 2)
+- [ ] T022 [US2] Amend the constitution (MINOR): principle I denies once keys are older than the staleness limit (bounded cached keys), principle III allows upstream tokens from the environment or a file (hardening 2)
 
 **Checkpoint**: every threat in threat-model.md has a passing test.
 
@@ -69,6 +69,7 @@ lands.
 ## Phase 7: Polish and cross-cutting
 
 - [ ] T030 Confirm every threat ID in threat-model.md appears in a test name (hardening 2)
+- [ ] T032 [US4] BenchmarkVerify in internal/gate: a cached-key decision, recorded in the PR against SC-004's 5 ms; the owner measures p99 on the host after rollout (hardening 2)
 - [ ] T031 Run `mise exec -- lefthook run pre-commit --all-files`, `go test -race -cover ./...` and the image build; record coverage in the PR (every PR)
 
 ## Dependencies

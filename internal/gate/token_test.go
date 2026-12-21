@@ -91,6 +91,8 @@ func TestTokenThreats(t *testing.T) {
 		{"T19_scope_only_in_scp", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"scope": nil, "scp": []string{"read:metrics"}})), 403, "insufficient_scope"},
 		{"T19_scope_not_a_string", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"scope": []string{"read:metrics"}})), 401, "invalid_token"},
 		{"T20_no_sub", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"sub": nil})), 401, "invalid_token"},
+		{"T20_no_jti", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"jti": nil})), 401, "invalid_token"},
+		{"T20_jti_not_a_string", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"jti": 42})), 401, "invalid_token"},
 		{"T20_no_client_id", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"client_id": nil})), 401, "invalid_token"},
 		{"T20_client_id_not_a_string", g, "metrics", bearer(is.token(t, "k1", jwt.MapClaims{"client_id": 7})), 401, "invalid_token"},
 		{"T20_client_not_allowed", g, "logs", bearer(is.token(t, "k1", jwt.MapClaims{"aud": logsResource, "scope": "read:logs", "client_id": "other-app"})), 401, "invalid_token"},
