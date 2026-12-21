@@ -40,3 +40,8 @@ jobs:
     with:
       # renovate: datasource=crate depName=lychee
       lychee-version: "0.24.2"
+      # Spec Kit files are vendored from github/spec-kit; its templates hold
+      # placeholder links.
+      exclude-paths: |-
+        ^\.specify/
+        ^\.github/skills/speckit-
