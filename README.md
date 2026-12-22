@@ -161,6 +161,7 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v ./jwt-gate.json:/config/jwt-gate.json:ro \
     -v ./secrets/my_api_token:/run/secrets/my_api_token:ro \
     -e DOMAINNAME=example.com \
+    -e COPILOT_APP_CLIENT_ID=<client ID of the Copilot app client> \
     ghcr.io/devsecninja/jwt-gate:<X.Y.Z>@sha256:<digest>
 ```
 

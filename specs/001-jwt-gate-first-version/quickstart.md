@@ -18,8 +18,10 @@ cp examples/jwt-gate.json config/jwt-gate.json
 jwt-gate check-config -config config/jwt-gate.json
 ```
 
-Run the image read-only with the config mounted at `/config/jwt-gate.json`, `DOMAINNAME` set, and
-the upstream tokens as Docker secrets at the paths in the config. Wait for `/readyz`.
+Run the image read-only with the config mounted at `/config/jwt-gate.json`, `DOMAINNAME` set,
+`COPILOT_APP_CLIENT_ID` set to the client ID Pocket ID shows for the "Copilot app" client (the
+example config's `allowed_clients`), `trusted_proxies` set to Traefik's fixed address on the gate's
+network, and the upstream tokens as Docker secrets at the paths in the config. Wait for `/readyz`.
 
 ## 3. Traefik
 

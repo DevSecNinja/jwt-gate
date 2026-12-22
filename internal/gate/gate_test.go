@@ -508,3 +508,24 @@ func TestUntrustedSource(t *testing.T) {
 		})
 	}
 }
+
+// TestEmptyAllowedClientsDeny covers threat-model.md T48 at request time: a
+// route whose allowed_clients is empty, which validation never lets through,
+// still refuses an otherwise valid token instead of allowing every client.
+func TestEmptyAllowedClientsDeny(t *testing.T) {
+	is := newIssuer(t)
+	for name, clients := range map[string][]string{"T48_nil_allowed_clients": nil, "T48_empty_allowed_clients": {}} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig(t, is.srv.URL)
+			cfg.Routes["metrics"].AllowedClients = clients
+			g := loadedGate(t, cfg, is.srv.Client())
+			rec := do(g, "/verify/metrics", bearer(is.token(t, "k1", nil)))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status %d, want 401", rec.Code)
+			}
+			if got := rec.Header().Get("Authorization"); got != "" {
+				t.Fatalf("upstream Authorization leaked: %q", got)
+			}
+		})
+	}
+}
