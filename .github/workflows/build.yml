@@ -334,19 +334,27 @@ jobs:
       # major cap ignores the retired date versions (2026.12.21), which would
       # otherwise sort above every semver release.
       - name: Move latest
+        id: latest
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |-
           current=""
-          if config="$(crane config --platform linux/amd64 "${IMAGE}:latest" 2>/dev/null)"; then
+          err="${RUNNER_TEMP}/latest-config.err"
+          if config="$(crane config --platform linux/amd64 "${IMAGE}:latest" 2>"${err}")"; then
               current="$(jq -r '.config.Labels["org.opencontainers.image.version"] // ""' <<<"${config}")"
+          elif ! grep -qi 'manifest unknown' "${err}"; then
+              # Any other error could hide a newer release; never risk moving latest back.
+              echo "::error::Could not read ${IMAGE}:latest: $(cat "${err}")"
+              exit 1
           fi
           if [[ "${current}" =~ ^[0-9]{1,3}\.[0-9]+\.[0-9]+$ ]] &&
               [[ "$(printf '%s\n%s\n' "${current}" "${VERSION}" | sort -V | tail -n 1)" != "${VERSION}" ]]; then
               echo "::notice::latest holds ${current}, newer than ${VERSION}; it is not moved"
+              echo "moved=false" >>"${GITHUB_OUTPUT}"
           else
               crane tag "${IMAGE}@${DIGEST}" latest
+              echo "moved=true" >>"${GITHUB_OUTPUT}"
           fi
 
       - name: Summary
@@ -354,12 +362,17 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
           TAG: ${{ steps.push.outputs.tag }}
           VERSION: ${{ needs.build.outputs.version }}
+          MOVED: ${{ steps.latest.outputs.moved }}
         run: |-
           {
               echo "### Published"
               echo
               echo "- Release: \`${IMAGE}:${VERSION}@${DIGEST}\`"
-              echo "- Also tagged: \`${TAG}\` and \`latest\`"
+              if [[ "${MOVED}" == "true" ]]; then
+                  echo "- Also tagged: \`${TAG}\` and \`latest\`"
+              else
+                  echo "- Also tagged: \`${TAG}\`; \`latest\` holds a newer release"
+              fi
               echo "- Verify: \`gh attestation verify oci://${IMAGE}@${DIGEST} --owner DevSecNinja\`"
           } >>"${GITHUB_STEP_SUMMARY}"
 
