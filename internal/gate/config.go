@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -42,8 +43,15 @@ type Config struct {
 	JWKSMaxStalenessRaw *string `json:"jwks_max_staleness,omitempty"`
 	// AllowHTTPIssuer permits a plain-HTTP issuer and JWKS URL. Tests only.
 	AllowHTTPIssuer bool `json:"allow_http_issuer,omitempty"`
+	// TrustedProxies lists the IP addresses or CIDR prefixes of the reverse
+	// proxy that calls /verify. A request from any other source is refused,
+	// so a caller that reaches the gate directly cannot trade a token for an
+	// upstream token, whatever headers it sends.
+	TrustedProxies []string `json:"trusted_proxies"`
 	// Routes maps a route name, used in /verify/<name>, to its rules.
 	Routes map[string]*Route `json:"routes"`
+
+	trustedProxies []netip.Prefix
 }
 
 // Route is one protected resource.
@@ -55,8 +63,10 @@ type Route struct {
 	Scope string `json:"scope"`
 	// ResourceName is the human-readable name in the metadata.
 	ResourceName string `json:"resource_name,omitempty"`
-	// AllowedClients, when set, limits the route to these client_id values.
-	AllowedClients []string `json:"allowed_clients,omitempty"`
+	// AllowedClients limits the route to these client_id values. Required:
+	// any other client of the issuer that obtains a token for the resource
+	// is refused.
+	AllowedClients []string `json:"allowed_clients"`
 	// UpstreamTokenFile and UpstreamTokenEnv name the file (a Docker secret)
 	// or environment variable holding the token that replaces the client's
 	// bearer token on the way upstream. Exactly one is required: the client's
@@ -167,6 +177,9 @@ func (c *Config) expand(lookup func(string) (string, bool)) error {
 	for i := range c.Algorithms {
 		ex("algorithms", &c.Algorithms[i])
 	}
+	for i := range c.TrustedProxies {
+		ex("trusted_proxies", &c.TrustedProxies[i])
+	}
 	for name, r := range c.Routes {
 		if r == nil {
 			continue
@@ -248,6 +261,18 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 	if l := time.Duration(*c.JWKSMaxStaleness); l < jwksRefresh || l > maxMaxStaleness {
 		errs = append(errs, fmt.Errorf("jwks_max_staleness must be between %s and %s", jwksRefresh, maxMaxStaleness))
 	}
+	if len(c.TrustedProxies) == 0 {
+		errs = append(errs, errors.New("trusted_proxies is required: the addresses of the reverse proxy that calls /verify"))
+	}
+	c.trustedProxies = nil
+	for i, s := range c.TrustedProxies {
+		p, err := parseTrustedProxy(s)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("trusted_proxies entry %d: %w", i+1, err))
+			continue
+		}
+		c.trustedProxies = append(c.trustedProxies, p)
+	}
 	if len(c.Routes) == 0 {
 		errs = append(errs, errors.New("at least one route is required"))
 	}
@@ -269,6 +294,9 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 			u, _ := url.Parse(r.Resource)
 			r.host = u.Hostname()
 		}
+		if len(r.AllowedClients) == 0 {
+			errs = append(errs, fmt.Errorf("route %q: allowed_clients is required: the client_id values that may use the route", name))
+		}
 		clients := map[string]bool{}
 		for _, c := range r.AllowedClients {
 			if c == "" || clients[c] {
@@ -285,6 +313,30 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// parseTrustedProxy reads one IP address or CIDR prefix. Errors never
+// include the value, which may have come from a variable.
+func parseTrustedProxy(s string) (netip.Prefix, error) {
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, errors.New("must be an IP address or a CIDR prefix")
+		}
+		if p.Addr().Is4In6() {
+			return netip.Prefix{}, errors.New("must not be an IPv4-mapped IPv6 prefix; use the IPv4 prefix")
+		}
+		if p.Bits() == 0 {
+			return netip.Prefix{}, errors.New("must not trust every address")
+		}
+		return p.Masked(), nil
+	}
+	a, err := netip.ParseAddr(s)
+	if err != nil || a.Zone() != "" {
+		return netip.Prefix{}, errors.New("must be an IP address or a CIDR prefix")
+	}
+	a = a.Unmap()
+	return netip.PrefixFrom(a, a.BitLen()), nil
 }
 
 // loadUpstreamToken reads the route's upstream token. Errors name the field,

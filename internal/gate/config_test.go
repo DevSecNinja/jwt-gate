@@ -11,12 +11,15 @@ import (
 // cfgWith builds a config whose only problem, if any, is the given part.
 func cfgWith(root, route string) string {
 	if route == "" {
-		route = `"resource": "https://a.example.test/mcp", "scope": "read:a", "upstream_token_env": "UP"`
+		route = `"resource": "https://a.example.test/mcp", "scope": "read:a", "allowed_clients": ["app"], "upstream_token_env": "UP"`
 	}
-	if root != "" {
-		root += ", "
+	if !strings.Contains(root, `"trusted_proxies"`) {
+		if root != "" {
+			root = ", " + root
+		}
+		root = `"trusted_proxies": ["172.20.0.2"]` + root
 	}
-	return `{` + root + `"issuer": "https://id.example.test", "routes": {"r": {` + route + `}}}`
+	return `{` + root + `, "issuer": "https://id.example.test", "routes": {"r": {` + route + `}}}`
 }
 
 func lookupFrom(env map[string]string) func(string) (string, bool) {
@@ -26,7 +29,7 @@ func lookupFrom(env map[string]string) func(string) (string, bool) {
 	}
 }
 
-var goodEnv = map[string]string{"UP": upstreamToken, "DOMAIN": "example.test", "EMPTY": ""}
+var goodEnv = map[string]string{"UP": upstreamToken, "DOMAIN": "example.test", "EMPTY": "", "PROXY": "172.20.0.2", "CLIENT": "app"}
 
 // TestConfigThreats covers threat-model.md T39, T40, T44 and T45.
 func TestConfigThreats(t *testing.T) {
@@ -90,6 +93,16 @@ func TestConfigThreats(t *testing.T) {
 		{"T44_duplicate_resource", `{"issuer": "https://id.example.test", "routes": {
 			"a": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "UP"},
 			"b": {"resource": "https://a.example.test/mcp", "scope": "y", "upstream_token_env": "UP"}}}`, "share resource"},
+		{"T46_no_trusted_proxies", `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": ["app"], "upstream_token_env": "UP"}}}`, "trusted_proxies is required"},
+		{"T46_empty_trusted_proxies", cfgWith(`"trusted_proxies": []`, ""), "trusted_proxies is required"},
+		{"T46_trust_every_ipv4_address", cfgWith(`"trusted_proxies": ["0.0.0.0/0"]`, ""), "every address"},
+		{"T46_trust_every_ipv6_address", cfgWith(`"trusted_proxies": ["::/0"]`, ""), "every address"},
+		{"T46_hostname_proxy", cfgWith(`"trusted_proxies": ["traefik"]`, ""), "IP address or a CIDR prefix"},
+		{"T46_zoned_proxy", cfgWith(`"trusted_proxies": ["fe80::1%eth0"]`, ""), "IP address or a CIDR prefix"},
+		{"T46_mapped_prefix", cfgWith(`"trusted_proxies": ["::ffff:172.20.0.0/120"]`, ""), "IPv4-mapped"},
+		{"T39_secret_in_trusted_proxy_not_in_error", cfgWith(`"trusted_proxies": ["${SECRET}"]`, ""), "trusted_proxies entry 1"},
+		{"T48_no_allowed_clients", cfgWith("", `"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "UP"`), "allowed_clients is required"},
+		{"T48_empty_allowed_clients", cfgWith("", `"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": [], "upstream_token_env": "UP"`), "allowed_clients is required"},
 		{"T45_no_upstream_token", cfgWith("", `"resource": "https://a.example.test/mcp", "scope": "x"`), "never passed through"},
 		{"T45_both_upstream_sources", cfgWith("", `"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "UP", "upstream_token_file": "/run/secrets/x"`), "not both"},
 	}
@@ -114,8 +127,9 @@ func TestParseConfigExpandsEnvironment(t *testing.T) {
 	if err := os.WriteFile(token, []byte(upstreamToken+"\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	raw := `{"issuer": "https://id.${DOMAIN}", "routes": {
-		"r": {"resource": "https://a.${DOMAIN}/mcp", "scope": "x", "resource_name": "$DOMAIN${EMPTY}", "upstream_token_file": "` + token + `"}}}`
+	raw := `{"issuer": "https://id.${DOMAIN}", "trusted_proxies": ["${PROXY}"], "routes": {
+		"r": {"resource": "https://a.${DOMAIN}/mcp", "scope": "x", "resource_name": "$DOMAIN${EMPTY}",
+			"allowed_clients": ["${CLIENT}"], "upstream_token_file": "` + token + `"}}}`
 	cfg, err := ParseConfig([]byte(raw), lookupFrom(goodEnv))
 	if err != nil {
 		t.Fatal(err)
@@ -126,6 +140,9 @@ func TestParseConfigExpandsEnvironment(t *testing.T) {
 	}
 	if r.ResourceName != "$DOMAIN" {
 		t.Fatalf("a bare $VAR must stay literal: %q", r.ResourceName)
+	}
+	if len(cfg.trustedProxies) != 1 || cfg.trustedProxies[0].String() != "172.20.0.2/32" || strings.Join(r.AllowedClients, ",") != "app" {
+		t.Fatalf("trusted proxies %v, allowed clients %v", cfg.trustedProxies, r.AllowedClients)
 	}
 	if r.upstreamToken != upstreamToken {
 		t.Fatal("the token file's trailing newline was not trimmed")
@@ -172,7 +189,7 @@ func TestExampleConfigIsValid(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	env := map[string]string{"DOMAINNAME": "example.com"}
+	env := map[string]string{"DOMAINNAME": "example.com", "COPILOT_APP_CLIENT_ID": "copilot-app"}
 	for _, name := range []string{"victoria_metrics_mcp_token", "victoria_logs_mcp_token"} {
 		p := filepath.Join(dir, name)
 		if err := os.WriteFile(p, []byte(upstreamToken), 0o600); err != nil {

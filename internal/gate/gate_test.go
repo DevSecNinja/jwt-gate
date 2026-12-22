@@ -149,9 +149,10 @@ func testConfigJSON(iss string) string {
 	return `{
 		"issuer": "` + iss + `",
 		"allow_http_issuer": true,
+		"trusted_proxies": ["192.0.2.1", "127.0.0.1", "2001:db8::/64"],
 		"routes": {
 			"metrics": {"resource": "` + metricsResource + `", "scope": "read:metrics",
-				"resource_name": "Metrics", "upstream_token_env": "UPSTREAM"},
+				"resource_name": "Metrics", "allowed_clients": ["copilot-app", "c"], "upstream_token_env": "UPSTREAM"},
 			"logs": {"resource": "` + logsResource + `", "scope": "read:logs",
 				"allowed_clients": ["copilot-app"], "upstream_token_env": "UPSTREAM"}
 		}
@@ -192,9 +193,17 @@ func newGate(t testing.TB, is *issuer) *Gate {
 	return loadedGate(t, testConfig(t, is.srv.URL), is.srv.Client())
 }
 
+// do sends a request from 192.0.2.1, a trusted proxy. Like Traefik, it adds
+// X-Forwarded-Host for the target's route and X-Forwarded-Proto https,
+// unless header has the key; a key without values sends no header.
 func do(g *Gate, target string, header http.Header) *httptest.ResponseRecorder {
+	return doFrom(g, "192.0.2.1:41000", target, header)
+}
+
+func doFrom(g *Gate, remote, target string, header http.Header) *httptest.ResponseRecorder {
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil)
-	for k, vs := range header {
+	req.RemoteAddr = remote
+	for k, vs := range forwarded(target, header) {
 		for _, v := range vs {
 			req.Header.Add(k, v)
 		}
@@ -202,6 +211,25 @@ func do(g *Gate, target string, header http.Header) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	g.ServeHTTP(rec, req)
 	return rec
+}
+
+// forwarded returns a copy of header with Traefik's forwarded headers for
+// the target's route added where header does not have the key.
+func forwarded(target string, header http.Header) http.Header {
+	h := header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	host := "metrics.example.test"
+	if strings.HasPrefix(target, "/verify/logs") {
+		host = "logs.example.test"
+	}
+	for k, v := range map[string]string{"X-Forwarded-Host": host, "X-Forwarded-Proto": "https"} {
+		if _, ok := h[k]; !ok {
+			h.Set(k, v)
+		}
+	}
+	return h
 }
 
 func bearer(tok string) http.Header {
@@ -268,6 +296,10 @@ func TestRoutingThreats(t *testing.T) {
 		{"T35_encoded_slash", "/verify/metrics%2Fx", ok, http.StatusNotFound},
 		{"T35_dot_segment", "/verify/x/../metrics", ok, http.StatusTemporaryRedirect},
 		{"T36_forwarded_uri_and_method", "/verify/metrics", with(with(ok, "X-Forwarded-Uri", "/admin/../../x?a=b"), "X-Forwarded-Method", "DELETE"), http.StatusOK},
+		{"T47_missing_forwarded_host", "/verify/metrics", with(ok, "X-Forwarded-Host"), http.StatusForbidden},
+		{"T47_empty_forwarded_host", "/verify/metrics", with(ok, "X-Forwarded-Host", ""), http.StatusForbidden},
+		{"T47_missing_forwarded_proto", "/verify/metrics", with(ok, "X-Forwarded-Proto"), http.StatusForbidden},
+		{"T47_missing_both_forwarded_headers", "/verify/metrics", with(with(ok, "X-Forwarded-Host"), "X-Forwarded-Proto"), http.StatusForbidden},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -438,4 +470,41 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.w.Write(p)
+}
+
+// TestUntrustedSource covers threat-model.md T46: a caller that reaches the
+// gate directly, not through the trusted proxy, is refused whatever it sends,
+// and never receives the upstream token.
+func TestUntrustedSource(t *testing.T) {
+	is := newIssuer(t)
+	g := newGate(t, is)
+	ok := bearer(is.token(t, "k1", nil))
+	for _, tc := range []struct {
+		name, remote, target string
+		status               int
+	}{
+		{"T46_trusted_proxy", "192.0.2.1:41000", "/verify/metrics", http.StatusOK},
+		{"T46_trusted_proxy_prefix", "[2001:db8::7]:41000", "/verify/metrics", http.StatusOK},
+		{"T46_trusted_proxy_ipv4_mapped", "[::ffff:192.0.2.1]:41000", "/verify/metrics", http.StatusOK},
+		{"T46_other_source", "198.51.100.7:41000", "/verify/metrics", http.StatusForbidden},
+		{"T46_neighbour_address", "192.0.2.2:41000", "/verify/metrics", http.StatusForbidden},
+		{"T46_outside_prefix", "[2001:db8:0:1::7]:41000", "/verify/metrics", http.StatusForbidden},
+		{"T46_unparsable_peer", "proxy", "/verify/metrics", http.StatusForbidden},
+		{"T46_unknown_route_hidden", "198.51.100.7:41000", "/verify/nope", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doFrom(g, tc.remote, tc.target, ok)
+			if rec.Code != tc.status {
+				t.Fatalf("status %d, want %d", rec.Code, tc.status)
+			}
+			if tc.status != http.StatusOK {
+				if got := rec.Header().Get("Authorization"); got != "" {
+					t.Fatalf("upstream Authorization leaked: %q", got)
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+					t.Fatalf("challenge on a refused source: %q", got)
+				}
+			}
+		})
+	}
 }

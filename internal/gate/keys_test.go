@@ -168,6 +168,8 @@ func TestKeyRefreshThreats(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Authorization", "Bearer "+sign(t, jwt.SigningMethodRS256, key, "unknown", nil, claims))
+		req.Header.Set("X-Forwarded-Host", "metrics.example.test")
+		req.Header.Set("X-Forwarded-Proto", "https")
 		start := time.Now()
 		resp, err := front.Client().Do(req)
 		if err != nil {

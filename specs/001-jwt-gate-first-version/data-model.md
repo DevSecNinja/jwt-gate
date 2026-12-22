@@ -14,6 +14,7 @@ configuration (one JSON object) and the per-request decision.
 | `max_token_lifetime` | duration          | no       | `1h`        | 1m to 24h; caps `exp - iat`                                      |
 | `jwks_max_staleness` | duration          | no       | `1h`        | 15m to 24h; older keys make the gate not ready                   |
 | `allow_http_issuer`  | bool              | no       | false       | tests only: permits `http` issuer and JWKS URLs                  |
+| `trusted_proxies`    | list of string    | yes      |             | IP addresses or CIDR prefixes; not empty, never `/0`             |
 | `routes`             | map name -> Route | yes      |             | at least one; names match `^[a-z0-9][a-z0-9-]{0,62}$`            |
 
 Durations are Go duration strings (`"30s"`, `"10m"`).
@@ -25,7 +26,7 @@ Durations are Go duration strings (`"30s"`, `"10m"`).
 | `resource`            | string         | yes      | `https`, lowercase host, no port, clean unescaped path, no trailing slash; unique |
 | `scope`               | string         | yes      | one RFC 6749 scope token                                                          |
 | `resource_name`       | string         | no       | shown in the metadata                                                             |
-| `allowed_clients`     | list of string | no       | when set, `client_id` must be on it; entries non-empty and unique                 |
+| `allowed_clients`     | list of string | yes      | `client_id` must be on it; not empty, entries non-empty and unique                |
 | `upstream_token_file` | string         | one of   | absolute path, read at startup, at most 64 KiB, one trailing newline trimmed      |
 | `upstream_token_env`  | string         | one of   | environment variable name                                                         |
 
@@ -58,5 +59,6 @@ empty one is allowed and caught by the field's own validation. A bare `$NAME` is
 | `route`                   | route name from the URL                                                                                             |
 | `method`, `host`, `uri`   | forwarded values; `uri` without query string or fragment                                                            |
 | `client_ip`               | first `X-Forwarded-For` value (informational; Traefik sets it)                                                      |
+| `peer`                    | address of the connection: the trusted proxy, or the refused direct caller                                          |
 | `sub`, `client_id`, `jti` | only after the signature verified                                                                                   |
 | `reason` (deny)           | fixed text naming the failed check, never token content; fetch errors name the URL, which has no query or user info |

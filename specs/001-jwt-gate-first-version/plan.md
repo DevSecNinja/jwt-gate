@@ -97,7 +97,7 @@ files. At this size a single package keeps the request path readable; each file 
 
 ## Design Notes
 
-- **Request flow** (`/verify/<route>`): route lookup (404) -> forwarded headers (403) -> readiness
+- **Request flow** (`/verify/<route>`): trusted proxy (403) -> route lookup (404) -> forwarded headers (403) -> readiness
   (503) -> bearer extraction (401) -> token validation (401) -> scope (403) -> allow (200 with the
   upstream token). Each step returns a reason code for the log.
 - **Token validation**: (1) `jwt.Parser` with `WithValidMethods`, `WithIssuer`, `WithAudience`,
@@ -112,8 +112,9 @@ files. At this size a single package keeps the request path readable; each file 
   unknown `kid` triggers one refresh per minute; the limiter decision and the in-flight refresh
   are registered together, and concurrent callers wait for that refresh instead of starting their
   own.
-- **Forwarded headers**: `X-Forwarded-Host` and `X-Forwarded-Proto` are checked only when present
-  (tests and direct calls omit them); Traefik always sends them.
+- **Forwarded headers**: `X-Forwarded-Host` and `X-Forwarded-Proto` are required; Traefik
+  always sends them, so a request without them did not come through ForwardAuth. The peer
+  address must be in `trusted_proxies` (fail-closed hardening after the first review).
 - **Errors and logging**: `log/slog` JSON on stdout. Library error strings appear only in the
   `reason` of denials and in key set fetch errors (URL and status, never bodies or tokens).
 
