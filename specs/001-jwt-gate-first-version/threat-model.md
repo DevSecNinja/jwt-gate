@@ -4,8 +4,8 @@ Assets: access to the APIs behind the gate (first the read-only metrics and logs
 upstream tokens the gate holds, and the integrity of each allow decision.
 
 Trust boundaries: client -> Traefik (TLS, LAN or VPN) -> jwt-gate (internal Docker network) ->
-issuer (Pocket ID) for discovery and keys. Traefik overwrites client `X-Forwarded-*` headers, and
-only Traefik can reach the gate.
+issuer (Pocket ID) for discovery and keys. Traefik overwrites client `X-Forwarded-*` headers. The
+deployment lets only Traefik reach the gate, and the gate enforces it with `trusted_proxies`.
 
 Attacker: anyone who can reach Traefik, possibly holding a legitimate token for another API, an
 ID token, an expired token, or a token for another client of the same Pocket ID.
@@ -61,28 +61,31 @@ lifetime, the audience binding and TLS. A `jti` cache is not used (spec clarific
 
 ## Transport and routing
 
-| ID  | Threat                                                            | Defence                                       | Result |
-| --- | ----------------------------------------------------------------- | --------------------------------------------- | ------ |
-| T27 | Token in a query string, cookie or other header                   | Only `Authorization` read                     | 401    |
-| T28 | Several `Authorization` headers (parser differential)             | Exactly one required                          | 401    |
-| T29 | Malformed scheme (`Basic`, empty token, tab, token with spaces)   | Strict `Bearer 1*SP token` parsing            | 401    |
-| T30 | Unknown route name                                                | Deny by default                               | 404    |
-| T31 | Middleware attached to the wrong router (other forwarded host)    | `X-Forwarded-Host` must equal the route host  | 403    |
-| T32 | Repeated `X-Forwarded-Host` or `X-Forwarded-Proto`                | Exactly one when present                      | 403    |
-| T33 | Forwarded host spelling variants (case, port, trailing dot)       | Normalised before the exact match             | match  |
-| T34 | Request over plain HTTP                                           | `X-Forwarded-Proto` must be `https`           | 403    |
-| T35 | Route name smuggling (encoded slash, dot segments, uppercase)     | Exact route name lookup                       | 404    |
-| T36 | Client-influenced `X-Forwarded-Uri` or method changes the outcome | Not used for decisions, only logged sanitised | same   |
+| ID  | Threat                                                                  | Defence                                                                                                 | Result |
+| --- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ------ |
+| T27 | Token in a query string, cookie or other header                         | Only `Authorization` read                                                                               | 401    |
+| T28 | Several `Authorization` headers (parser differential)                   | Exactly one required                                                                                    | 401    |
+| T29 | Malformed scheme (`Basic`, empty token, tab, token with spaces)         | Strict `Bearer 1*SP token` parsing                                                                      | 401    |
+| T30 | Unknown route name                                                      | Deny by default                                                                                         | 404    |
+| T31 | Middleware attached to the wrong router (other forwarded host)          | `X-Forwarded-Host` must equal the route host                                                            | 403    |
+| T32 | Repeated `X-Forwarded-Host` or `X-Forwarded-Proto`                      | Exactly one when present                                                                                | 403    |
+| T33 | Forwarded host spelling variants (case, port, trailing dot)             | Normalised before the exact match                                                                       | match  |
+| T34 | Request over plain HTTP                                                 | `X-Forwarded-Proto` must be `https`                                                                     | 403    |
+| T35 | Route name smuggling (encoded slash, dot segments, uppercase)           | Exact route name lookup                                                                                 | 404    |
+| T36 | Client-influenced `X-Forwarded-Uri` or method changes the outcome       | Not used for decisions, only logged sanitised                                                           | same   |
+| T46 | Direct caller, bypassing Traefik, trades a token for the upstream token | Peer address must be in `trusted_proxies`, checked first; the list is mandatory and never every address | 403    |
+| T47 | Request without the forwarded headers (not through ForwardAuth)         | `X-Forwarded-Host` and `X-Forwarded-Proto` required                                                     | 403    |
 
 ## Secrets
 
-| ID  | Threat                                                    | Defence                                  | Result       |
-| --- | --------------------------------------------------------- | ---------------------------------------- | ------------ |
-| T37 | Upstream token leaks on a deny response                   | Header set only on 200                   | absent       |
-| T38 | Token, upstream token or query string in logs             | Metadata-only logging; URI without query | absent       |
-| T39 | Secret printed in a config error                          | Errors name the source, never the value  | absent       |
-| T40 | Upstream token with whitespace or control characters      | Validation at startup                    | config error |
-| T45 | Route without an upstream token passes the caller's token | Upstream token mandatory on every route  | config error |
+| ID  | Threat                                                        | Defence                                    | Result            |
+| --- | ------------------------------------------------------------- | ------------------------------------------ | ----------------- |
+| T37 | Upstream token leaks on a deny response                       | Header set only on 200                     | absent            |
+| T38 | Token, upstream token or query string in logs                 | Metadata-only logging; URI without query   | absent            |
+| T39 | Secret printed in a config error                              | Errors name the source, never the value    | absent            |
+| T40 | Upstream token with whitespace or control characters          | Validation at startup                      | config error      |
+| T45 | Route without an upstream token passes the caller's token     | Upstream token mandatory on every route    | config error      |
+| T48 | Another client of the issuer obtains a token for the resource | `allowed_clients` mandatory on every route | config error, 401 |
 
 ## Availability and configuration
 
@@ -97,6 +100,4 @@ lifetime, the audience binding and TLS. A `jti` cache is not used (spec clarific
 
 - Compromise of Pocket ID or its signing key, of Traefik, or of the host.
 - Token theft from the client device; revocation before expiry (bounded by the 5-minute lifetime).
-- Direct requests from outside the proxy network: the deployment puts the gate on an internal
-  network that only Traefik joins.
 - Denial of service beyond connection timeouts and the unknown-`kid` rate limit.

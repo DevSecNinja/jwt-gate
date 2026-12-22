@@ -21,8 +21,9 @@ func writeFile(t *testing.T, name, content string) string {
 func TestCheckConfig(t *testing.T) {
 	secret := strings.Repeat("s3cr3t", 8)
 	token := writeFile(t, "token", secret+"\n")
-	valid := writeFile(t, "ok.json", `{"issuer": "https://id.example.test", "routes": {"r": {
-		"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_file": "`+token+`"}}}`)
+	valid := writeFile(t, "ok.json", `{"issuer": "https://id.example.test",
+		"trusted_proxies": ["172.20.0.2"], "routes": {"r": {"resource": "https://a.example.test/mcp",
+		"scope": "x", "allowed_clients": ["app"], "upstream_token_file": "`+token+`"}}}`)
 	badToken := writeFile(t, "bad-token", "short "+secret)
 	invalid := writeFile(t, "bad.json", `{"issuer": "https://id.example.test", "routes": {"r": {
 		"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_file": "`+badToken+`"}}}`)

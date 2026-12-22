@@ -182,9 +182,11 @@ Authorization decision
 - **FR-001**: The gate MUST expose `/verify/<route>` for Traefik forwardAuth and answer 200 to
   allow, 401 or 403 to deny, 404 for an unknown route and 503 while not ready. No other path
   allows.
-- **FR-002**: The gate MUST deny with 403 when `X-Forwarded-Host` is present but repeated or not
+- **FR-002**: The gate MUST deny with 403 when `X-Forwarded-Host` is missing, repeated or not
   equal to the route's resource host (case-insensitive, port and trailing dot ignored), and when
-  `X-Forwarded-Proto` is present but not `https`.
+  `X-Forwarded-Proto` is missing, repeated or not `https`. Before any other check, it MUST deny
+  with 403 a request whose connection does not come from one of the configured
+  `trusted_proxies`, which are mandatory and never every address.
 - **FR-003**: The gate MUST read the token from exactly one `Authorization` header with the
   `Bearer` scheme (case-insensitive) followed by one or more spaces, and MUST NOT read tokens from
   query strings, cookies, bodies or other headers. Tokens over 8 KiB are refused.
@@ -203,8 +205,8 @@ Token validation
   when present, `nbf` (not in the future), each with the configured leeway, and MUST reject tokens
   whose `exp - iat` exceeds `max_token_lifetime`.
 - **FR-008**: The gate MUST require non-empty string `sub`, `client_id` and `jti` claims (RFC 9068
-  section 2.2), and MUST deny when the route lists `allowed_clients` and the token's `client_id` is
-  not on the list. `jti` is required but not tracked: there is no replay cache.
+  section 2.2), and MUST deny when the token's `client_id` is not on the route's `allowed_clients`,
+  which every route MUST list. `jti` is required but not tracked: there is no replay cache.
 - **FR-009**: The gate MUST require the route's scope as a whole space-delimited value of the
   `scope` claim; a missing scope yields 403 `insufficient_scope`, a `scope` claim that is not a
   string yields 401 `invalid_token`.
@@ -287,7 +289,8 @@ Configuration, logging and hardening
   public PKCE client granted both APIs on behalf of people, with 5-minute access tokens and 7-day
   refresh tokens. Clients are registered in Pocket ID, not in the gate.
 - Only Traefik can reach the gate (internal Docker network), and Traefik overwrites client
-  `X-Forwarded-*` headers (`trustForwardHeader: false`). A separate Traefik router sends each
+  `X-Forwarded-*` headers (`trustForwardHeader: false`). The gate does not rely on the network
+  alone: it answers only Traefik's address (`trusted_proxies`) and requires the forwarded headers. A separate Traefik router sends each
   metadata path to the gate without forwardAuth.
 - Token introspection and revocation are out of scope; the 5-minute lifetime bounds revocation
   delay. Rate limiting and a metrics endpoint are out of scope for this version.

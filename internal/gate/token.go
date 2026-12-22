@@ -95,7 +95,8 @@ func (g *Gate) validate(raw string, route *Route, keyFor jwt.Keyfunc) (jwt.MapCl
 			return nil, fmt.Errorf("%s is missing", key)
 		}
 	}
-	if len(route.AllowedClients) > 0 && !slices.Contains(route.AllowedClients, claims["client_id"].(string)) {
+	// Config validation requires allowed_clients; an empty list still denies.
+	if !slices.Contains(route.AllowedClients, claims["client_id"].(string)) {
 		return nil, errors.New("client is not allowed on this route")
 	}
 	return claims, nil

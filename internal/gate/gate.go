@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -88,6 +89,12 @@ func (g *Gate) readyz(w http.ResponseWriter, _ *http.Request) {
 // headers; any non-2xx response, with its headers, goes back to the client.
 func (g *Gate) verify(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("route")
+	// Checked first: only the proxy that runs the ForwardAuth middleware may
+	// ask, so a direct caller learns nothing about routes or tokens.
+	if !g.fromTrustedProxy(r) {
+		g.deny(w, r, name, nil, http.StatusForbidden, "", "request not from a trusted proxy", nil)
+		return
+	}
 	route, ok := g.cfg.Routes[name]
 	if !ok {
 		g.deny(w, r, name, nil, http.StatusNotFound, "", "unknown route", nil)
@@ -158,25 +165,46 @@ func (g *Gate) deny(w http.ResponseWriter, r *http.Request, name string, route *
 	http.Error(w, http.StatusText(status), status)
 }
 
-// checkForwarded cross-checks the headers Traefik adds. The route comes from
-// the forwardAuth URL, so a forwarded host that is not the route's host means
-// the middleware is attached to the wrong router. Both headers are optional
-// because only Traefik sets them.
-func checkForwarded(h http.Header, route *Route) error {
-	if hosts := h.Values("X-Forwarded-Host"); len(hosts) > 0 {
-		// A comma means a coalesced list, whose first part could be read as
-		// the host and the rest as a port.
-		if len(hosts) > 1 || strings.Contains(hosts[0], ",") {
-			return errors.New("repeated X-Forwarded-Host")
-		}
-		if normalizeHost(hosts[0]) != route.host {
-			return errors.New("forwarded host does not match the route")
+// fromTrustedProxy reports whether the connection comes from one of the
+// configured trusted proxies. The peer address is used, never a header.
+func (g *Gate) fromTrustedProxy(r *http.Request) bool {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	addr := ap.Addr().Unmap().WithZone("")
+	for _, p := range g.cfg.trustedProxies {
+		if p.Contains(addr) {
+			return true
 		}
 	}
-	if protos := h.Values("X-Forwarded-Proto"); len(protos) > 0 {
-		if len(protos) > 1 || !strings.EqualFold(protos[0], "https") {
-			return errors.New("forwarded scheme is not https")
-		}
+	return false
+}
+
+// checkForwarded cross-checks the headers Traefik adds to every ForwardAuth
+// request. The route comes from the forwardAuth URL, so a forwarded host that
+// is not the route's host means the middleware is attached to the wrong
+// router. Both headers are required: a request without them did not come
+// through the ForwardAuth middleware, so it fails closed.
+func checkForwarded(h http.Header, route *Route) error {
+	hosts := h.Values("X-Forwarded-Host")
+	if len(hosts) == 0 {
+		return errors.New("missing X-Forwarded-Host")
+	}
+	// A comma means a coalesced list, whose first part could be read as the
+	// host and the rest as a port.
+	if len(hosts) > 1 || strings.Contains(hosts[0], ",") {
+		return errors.New("repeated X-Forwarded-Host")
+	}
+	if normalizeHost(hosts[0]) != route.host {
+		return errors.New("forwarded host does not match the route")
+	}
+	protos := h.Values("X-Forwarded-Proto")
+	if len(protos) == 0 {
+		return errors.New("missing X-Forwarded-Proto")
+	}
+	if len(protos) > 1 || !strings.EqualFold(protos[0], "https") {
+		return errors.New("forwarded scheme is not https")
 	}
 	return nil
 }
@@ -233,7 +261,17 @@ func requestAttrs(r *http.Request, route string) []any {
 		"host", r.Header.Get("X-Forwarded-Host"),
 		"uri", withoutQuery(r.Header.Get("X-Forwarded-Uri")),
 		"client_ip", firstForwardedFor(r),
+		"peer", peerIP(r),
 	}
+}
+
+// peerIP is the address of the connection, which for an allowed request is
+// the trusted proxy.
+func peerIP(r *http.Request) string {
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		return ap.Addr().Unmap().String()
+	}
+	return ""
 }
 
 func firstForwardedFor(r *http.Request) string {

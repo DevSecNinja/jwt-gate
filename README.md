@@ -49,16 +49,22 @@ sequenceDiagram
 - **Claims:** `iss` must equal the configured issuer, `aud` must contain the
   route's `resource`, `exp` and `iat` are required, and `nbf` is checked
   when present, all with the configured leeway. `exp - iat` may not exceed
-  `max_token_lifetime`. `sub` and `client_id` are required, and a route can
-  limit `client_id` with `allowed_clients`. Only the configured asymmetric
+  `max_token_lifetime`. `sub` and `client_id` are required, and every route
+  limits `client_id` with `allowed_clients`. Only the configured asymmetric
   algorithms are accepted (default `RS256`); HMAC and `none` cannot be
   configured.
 - **Scope:** the route's scope must be one of the space-separated values of
   the `scope` claim. `scp` is not read.
-- **Forwarded headers:** when Traefik sends `X-Forwarded-Host`, it must be
-  the host of the route's `resource`, so a middleware attached to the wrong
-  router denies. `X-Forwarded-Proto`, when present, must be `https`. Both
-  denials are 403 without a challenge.
+- **Trusted proxy:** `/verify` answers only connections from
+  `trusted_proxies`, the addresses of the reverse proxy that runs the
+  ForwardAuth middleware. Any other source gets 403 without a challenge,
+  before the route is looked up, so a caller that reaches the gate directly
+  cannot trade a valid token for the upstream token.
+- **Forwarded headers:** `X-Forwarded-Host` and `X-Forwarded-Proto`, which
+  Traefik adds to every ForwardAuth request, are required, exactly once.
+  `X-Forwarded-Host` must be the host of the route's `resource`, so a
+  middleware attached to the wrong router denies, and `X-Forwarded-Proto`
+  must be `https`. A missing or wrong header is 403 without a challenge.
 - **Token source:** only the `Authorization` header, exactly once, with the
   `Bearer` scheme followed by one or more spaces. Query strings, form
   bodies and cookies are never read.
@@ -74,12 +80,12 @@ sequenceDiagram
 
 ## Endpoints
 
-| Path                                               | Purpose                                                                                                                                                                           |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 403 for a forwarded host or scheme that does not fit, 404 for an unknown route, 503 while keys are missing or stale |
-| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route. Sent with `Access-Control-Allow-Origin: *`                                |
-| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                                                                                       |
-| `GET /readyz`                                      | 200 while signing keys are loaded and not older than `jwks_max_staleness`                                                                                                         |
+| Path                                               | Purpose                                                                                                                                                                                                     |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/verify/<route>`                                  | ForwardAuth target. 200 on success, 401/403 with a challenge, 403 for an untrusted source or a missing or unfitting forwarded host or scheme, 404 for an unknown route, 503 while keys are missing or stale |
+| `GET /.well-known/oauth-protected-resource/<path>` | RFC 9728 metadata. The resource is rebuilt from the `Host` header and the path, and must match a route. Sent with `Access-Control-Allow-Origin: *`                                                          |
+| `GET /healthz`                                     | Liveness, used by the image's `HEALTHCHECK`                                                                                                                                                                 |
+| `GET /readyz`                                      | 200 while signing keys are loaded and not older than `jwks_max_staleness`                                                                                                                                   |
 
 ## Configuration
 
@@ -98,10 +104,11 @@ checks without starting it.
 | `leeway`                            | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
 | `max_token_lifetime`                | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                  |
 | `jwks_max_staleness`                | no       | How long the last good keys stay in use when refreshes fail; default `1h`, between `15m` and `24h`                                                                  |
+| `trusted_proxies`                   | yes      | IP addresses or CIDR prefixes of the reverse proxy that calls `/verify`; `0.0.0.0/0` and `::/0` are refused                                                         |
 | `routes.<name>.resource`            | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
 | `routes.<name>.scope`               | yes      | One scope the token must carry                                                                                                                                      |
 | `routes.<name>.resource_name`       | no       | Name in the metadata                                                                                                                                                |
-| `routes.<name>.allowed_clients`     | no       | `client_id` values allowed on the route; any client when absent                                                                                                     |
+| `routes.<name>.allowed_clients`     | yes      | `client_id` values allowed on the route; any other client of the issuer is refused                                                                                  |
 | `routes.<name>.upstream_token_file` | one of   | Absolute path of a file (a Docker secret) with the upstream token; one trailing newline is trimmed                                                                  |
 | `routes.<name>.upstream_token_env`  | one of   | Environment variable with the upstream token                                                                                                                        |
 
@@ -141,6 +148,12 @@ Always list `Authorization` in `authResponseHeaders`. Traefik removes every
 listed header from the forwarded request before it copies the gate's values,
 so the upstream receives the upstream token and never the client's JWT.
 
+Keep `trustForwardHeader` off (the default), so Traefik sets the forwarded
+headers itself. Put the gate on a network that only Traefik joins, publish
+no port, and give Traefik a fixed address on that network to list in
+`trusted_proxies`. Do not list the network's whole subnet: its gateway is
+the Docker host.
+
 ## Running
 
 ```sh
@@ -148,6 +161,7 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges \
     -v ./jwt-gate.json:/config/jwt-gate.json:ro \
     -v ./secrets/my_api_token:/run/secrets/my_api_token:ro \
     -e DOMAINNAME=example.com \
+    -e COPILOT_APP_CLIENT_ID=<client ID of the Copilot app client> \
     ghcr.io/devsecninja/jwt-gate:<X.Y.Z>@sha256:<digest>
 ```
 

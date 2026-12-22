@@ -72,6 +72,12 @@ lands.
 - [x] T032 [US4] BenchmarkVerify in internal/gate: a cached-key decision, recorded in the PR against SC-004's 5 ms; the owner measures p99 on the host after rollout (hardening 2)
 - [x] T031 Run `mise exec -- lefthook run pre-commit --all-files`, `go test -race -cover ./...` and the image build; record coverage in the PR (every PR)
 
+## Phase 8: Fail-closed hardening before 0.1.0
+
+- [x] T033 [US2] Mandatory `trusted_proxies`, checked before the route lookup; required
+      `X-Forwarded-Host` and `X-Forwarded-Proto`; mandatory `allowed_clients`; tests T46 to T48 in
+      internal/gate (owner decision, 2026-12-22)
+
 ## Dependencies
 
 - Phase 2 blocks all stories. T009 blocks the rest of US1 and US2.
