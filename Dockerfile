@@ -24,8 +24,10 @@ RUN CGO_ENABLED=0 go build -ldflags "-s -w" -trimpath -o /out/jwt-gate ./cmd/jwt
 FROM ${RUNTIME_IMAGE}
 ARG RUNTIME_IMAGE
 ARG REVISION=unknown
+ARG VERSION=dev
 
 LABEL org.opencontainers.image.title="jwt-gate" \
+      org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.description="Traefik ForwardAuth server that validates bearer JWTs per route and serves RFC 9728 metadata" \
       org.opencontainers.image.source="https://github.com/DevSecNinja/jwt-gate" \
       org.opencontainers.image.revision="${REVISION}" \

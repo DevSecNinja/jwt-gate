@@ -65,8 +65,9 @@ hides the exposure.
 - The build gates on Trivy (any fixable HIGH or CRITICAL finding fails the
     run), publishes an SBOM and build provenance, and attests every pushed
     digest. Releases are semver: release-please cuts `vX.Y.Z` from
-    Conventional Commits, and the image gets the release tag `X.Y.Z`, which
-    never moves.
+    Conventional Commits, the image gets the release tag `X.Y.Z`, which
+    never moves, and the GitHub Release is published only after the image
+    is attested.
 - New dependencies need a reason, a maintained upstream and a mainstream
     choice over a niche one.
 

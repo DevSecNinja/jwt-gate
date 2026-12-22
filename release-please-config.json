@@ -4,16 +4,18 @@
   "include-component-in-tag": false,
   "include-v-in-tag": true,
   "skip-github-release": false,
+  "draft": true,
+  "force-tag-creation": true,
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": false,
-  "draft": false,
   "draft-pull-request": false,
   "prerelease": false,
   "packages": {
     ".": {
       "release-type": "simple",
       "package-name": "jwt-gate",
-      "changelog-path": "CHANGELOG.md"
+      "changelog-path": "CHANGELOG.md",
+      "initial-version": "0.1.0"
     }
   }
 }

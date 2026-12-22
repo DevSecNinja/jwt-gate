@@ -6,24 +6,28 @@
 # and therefore holds no write token, no OIDC token and no registry push
 # credentials. It exports the image, with its SBOM and provenance attestations,
 # as an OCI archive. The publish job never executes repository code: it only
-# copies that archive to GHCR by digest and attests it.
+# copies that archive to GHCR by digest, attests it, and moves `latest`.
 #
-# Tags: a push to main publishes the 12-character commit tag only, which is not
-# a release. A `vX.Y.Z` git tag, which release-please creates when its release
-# PR merges (release-please.yml), publishes the semver release tag `X.Y.Z` and
-# moves `latest`. A release tag never moves.
+# Releases are semver. Merging the Release Please PR (release-please.yml) creates
+# a draft GitHub Release and pushes its `vX.Y.Z` tag; that tag run builds and
+# scans again, publishes the image as `X.Y.Z` (no `v`) and its 12-character
+# commit SHA, moves `latest` unless a newer release holds it, and then
+# publishes the draft. Pushes to main and pull requests only build and scan
+# (pull requests also run a publish dry run), so every published image is a
+# release.
 #
 # This repository does not soak: consumers such as DevSecNinja/truenas-apps
-# soak each published `X.Y.Z` tag through DevSecNinja/image-release-ledger.
+# soak each published release through DevSecNinja/image-release-ledger.
 name: Build image
 
 on:
   push:
     branches:
       - main
-    # Release tags from release-please. Path filters do not apply to tags.
+    # Release Please pushes these with the Automation App token. Path filters
+    # are not evaluated for tag pushes, so every release tag builds.
     tags:
-      - "v*"
+      - v*
     paths:
       - Dockerfile
       - .dockerignore
@@ -67,6 +71,7 @@ jobs:
       contents: read
     outputs:
       image: ${{ steps.creds.outputs.available }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Harden runner
         uses: DevSecNinja/.github/actions/harden-runner@be4ad185104ac024876f6a1db398786a5511d435 # v6.1.0
@@ -75,6 +80,21 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # A release tag must be vX.Y.Z; anything else (main, pull requests) builds
+      # as version "dev" and is never published.
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                  echo "::error::Release tags must be vX.Y.Z, got ${GITHUB_REF_NAME}"
+                  exit 1
+              fi
+              echo "version=${GITHUB_REF_NAME#v}" >>"${GITHUB_OUTPUT}"
+          else
+              echo "version=dev" >>"${GITHUB_OUTPUT}"
+          fi
 
       - name: Setup Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
@@ -128,7 +148,9 @@ jobs:
           context: .
           file: Dockerfile
           platforms: ${{ env.PLATFORMS }}
-          build-args: REVISION=${{ github.sha }}
+          build-args: |
+            REVISION=${{ github.sha }}
+            VERSION=${{ steps.version.outputs.version }}
           provenance: mode=max
           sbom: true
           # GHCR links a package to its repository through annotations on the
@@ -158,6 +180,7 @@ jobs:
         if: steps.creds.outputs.available == 'true'
         env:
           SCAN_DIR: ${{ runner.temp }}/scan
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p "${SCAN_DIR}"
           IFS=',' read -r -a platforms <<<"${PLATFORMS}"
@@ -165,7 +188,7 @@ jobs:
           for platform in "${platforms[@]}"; do
               arch="${platform#linux/}"
               docker buildx build --quiet --platform "${platform}" -f Dockerfile \
-                  --build-arg "REVISION=${GITHUB_SHA}" \
+                  --build-arg "REVISION=${GITHUB_SHA}" --build-arg "VERSION=${VERSION}" \
                   --provenance=false --sbom=false \
                   --output "type=docker,dest=${SCAN_DIR}/${arch}.tar" .
               echo "::group::Trivy ${platform}"
@@ -193,12 +216,18 @@ jobs:
   # Keep the publish-dry-run job below in sync with any change here.
   publish:
     name: Publish
-    if: >-
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # One release publish at a time, so the `latest` guard below sees the
+    # previous release's result. GitHub keeps one pending run per group and
+    # cancels an older pending one; rerun a cancelled release tag if needed.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -240,49 +269,19 @@ jobs:
           # renovate: datasource=github-releases depName=jdx/mise
           version: 2026.12.3
 
-      # A release tag must be vX.Y.Z and must not exist yet: release tags never
-      # move. Any registry error other than "manifest unknown" could hide an
-      # existing tag, so it fails the run too.
-      - name: Choose the tag
-        id: tag
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-              if [[ ! "${GITHUB_REF_NAME}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-                  echo "::error::${GITHUB_REF_NAME} is not a vX.Y.Z release tag"
-                  exit 1
-              fi
-              tag="${BASH_REMATCH[1]}"
-              echo "release=true" >>"${GITHUB_OUTPUT}"
-          else
-              tag="${GITHUB_SHA:0:12}"
-              echo "release=false" >>"${GITHUB_OUTPUT}"
-          fi
-          echo "tag=${tag}" >>"${GITHUB_OUTPUT}"
-
       # crane writes every manifest byte for byte and, on failure, prints the
       # registry's own error response without debug output, so no token ends
-      # up in this public log.
+      # up in this public log. The tag is this repository's commit.
       - name: Push by digest
         id: push
         env:
           ARCHIVE: ${{ runner.temp }}/jwt-gate.oci.tar
           LAYOUT: ${{ runner.temp }}/layout
-          TAG: ${{ steps.tag.outputs.tag }}
-          RELEASE: ${{ steps.tag.outputs.release }}
         run: |
           mkdir -p "${LAYOUT}"
           tar -xf "${ARCHIVE}" -C "${LAYOUT}"
           digest="$(jq -r '.manifests[0].digest' "${LAYOUT}/index.json")"
-          tag="${TAG}"
-          if [[ "${RELEASE}" == "true" ]]; then
-              if out="$(crane digest "${IMAGE}:${tag}" 2>&1)"; then
-                  echo "::error::${IMAGE}:${tag} already exists; release tags never move"
-                  exit 1
-              elif ! grep -qi 'manifest unknown' <<<"${out}"; then
-                  echo "::error::Could not check ${IMAGE}:${tag}: ${out}"
-                  exit 1
-              fi
-          fi
+          tag="${GITHUB_SHA:0:12}"
           for attempt in 1 2 3; do
               if crane push "${LAYOUT}" "${IMAGE}:${tag}"; then
                   break
@@ -308,37 +307,118 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
-      # Only releases move latest; commit tags from main never do.
-      - name: Move latest
-        if: steps.tag.outputs.release == 'true'
+      # Release tag X.Y.Z (the git tag without its `v`), which consumers pin and
+      # DevSecNinja/image-release-ledger records. A release tag never moves:
+      # rerunning this job with the same archive is fine, but a different
+      # digest for an existing version fails the run.
+      - name: Add release tag
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
-        run: crane tag "${IMAGE}@${DIGEST}" latest
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          if out="$(crane digest "${IMAGE}:${VERSION}" 2>&1)"; then
+              if [[ "${out}" != "${DIGEST}" ]]; then
+                  echo "::error::${IMAGE}:${VERSION} already points to ${out}; release tags never move"
+                  exit 1
+              fi
+          elif grep -qi 'manifest unknown' <<<"${out}"; then
+              crane tag "${IMAGE}@${DIGEST}" "${VERSION}"
+          else
+              # Any other error could hide an existing tag; never risk moving it.
+              echo "::error::Could not check ${IMAGE}:${VERSION}: ${out}"
+              exit 1
+          fi
+
+      # `latest` follows the highest release: a release older than the one
+      # `latest` holds (an out-of-order run or a rerun) leaves it alone. The
+      # major cap ignores the retired date versions (2026.12.21), which would
+      # otherwise sort above every semver release.
+      - name: Move latest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |-
+          current=""
+          if config="$(crane config --platform linux/amd64 "${IMAGE}:latest" 2>/dev/null)"; then
+              current="$(jq -r '.config.Labels["org.opencontainers.image.version"] // ""' <<<"${config}")"
+          fi
+          if [[ "${current}" =~ ^[0-9]{1,3}\.[0-9]+\.[0-9]+$ ]] &&
+              [[ "$(printf '%s\n%s\n' "${current}" "${VERSION}" | sort -V | tail -n 1)" != "${VERSION}" ]]; then
+              echo "::notice::latest holds ${current}, newer than ${VERSION}; it is not moved"
+          else
+              crane tag "${IMAGE}@${DIGEST}" latest
+          fi
 
       - name: Summary
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           TAG: ${{ steps.push.outputs.tag }}
-          RELEASE: ${{ steps.tag.outputs.release }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |-
           {
               echo "### Published"
               echo
-              if [[ "${RELEASE}" == "true" ]]; then
-                  echo "- Release: \`${IMAGE}:${TAG}@${DIGEST}\` (also \`latest\`)"
-              else
-                  echo "- Commit build: \`${IMAGE}:${TAG}@${DIGEST}\` (not a release; \`latest\` unchanged)"
-              fi
+              echo "- Release: \`${IMAGE}:${VERSION}@${DIGEST}\`"
+              echo "- Also tagged: \`${TAG}\` and \`latest\`"
               echo "- Verify: \`gh attestation verify oci://${IMAGE}@${DIGEST} --owner DevSecNinja\`"
           } >>"${GITHUB_STEP_SUMMARY}"
+
+  # The GitHub Release goes public last, after the image is published and
+  # attested, so a release never points to an image that failed to publish.
+  # Release Please created it as a draft together with this tag
+  # (release-please-config.json); this job appends the image to Release
+  # Please's notes and publishes it in one call. Drafts are mutable, so this
+  # works with Immutable Releases.
+  release:
+    name: GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs:
+      - build
+      - publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # gh release edit
+    steps:
+      - name: Harden runner
+        uses: DevSecNinja/.github/actions/harden-runner@be4ad185104ac024876f6a1db398786a5511d435 # v6.1.0
+
+      - name: Publish the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |-
+          if ! draft="$(gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq .isDraft)"; then
+              echo "::error::No GitHub Release for ${TAG}; release tags come from Release Please, which creates the draft"
+              exit 1
+          fi
+          if [[ "${draft}" != "true" ]]; then
+              echo "::notice::${TAG} is already published"
+              exit 0
+          fi
+          notes="${RUNNER_TEMP}/release-notes.md"
+          gh release view "${TAG}" --repo "${REPO}" --json body --jq .body >"${notes}"
+          # The printf formats are Markdown, not shell expansions.
+          # shellcheck disable=SC2016
+          {
+              printf '\n\n## Image\n\n'
+              printf '`%s:%s@%s`\n\n' "${IMAGE}" "${VERSION}" "${DIGEST}"
+              printf 'Verify its build provenance:\n\n'
+              printf '```sh\ngh attestation verify oci://%s@%s --owner DevSecNinja\n```\n' "${IMAGE}" "${DIGEST}"
+          } >>"${notes}"
+          gh release edit "${TAG}" --repo "${REPO}" --notes-file "${notes}" --draft=false
 
   # Pull requests: runs Publish's setup in the same environment (the image
   # archive plus .mise.toml only, no full checkout) and the same crane push,
   # digest check and tag commands, against a throwaway local registry instead
-  # of GHCR, for both a commit tag and a release tag. Keep that shared part in
-  # sync with Publish. It does not cover GHCR login, provenance attestation, the
-  # push retries or an existing release tag, and the local registry is more
-  # lenient than GHCR, so it does not prove GHCR accepts the push.
+  # of GHCR, with 0.0.0 as the release version. Keep that shared part in sync
+  # with Publish. It does not cover GHCR login, provenance attestation, the
+  # push retries, an existing release tag or the GitHub Release, and the local
+  # registry is more lenient than GHCR, so it does not prove GHCR accepts the
+  # push.
   publish-dry-run:
     name: Publish dry run
     if: github.event_name == 'pull_request' && needs.build.outputs.image == 'true'
@@ -390,12 +470,12 @@ jobs:
           tag="${GITHUB_SHA:0:12}"
           crane push "${LAYOUT}" "${IMAGE}:${tag}"
           pushed="$(crane digest "${IMAGE}:${tag}")"
-          release_tag="0.0.0"
-          out="$(crane digest "${IMAGE}:${release_tag}" 2>&1)" || true
+          version=0.0.0
+          out="$(crane digest "${IMAGE}:${version}" 2>&1)" || true
           grep -qi 'manifest unknown' <<<"${out}"
-          crane push "${LAYOUT}" "${IMAGE}:${release_tag}"
+          crane tag "${IMAGE}@${digest}" "${version}"
           crane tag "${IMAGE}@${digest}" latest
-          for ref in "${tag}" "${release_tag}" latest; do
+          for ref in "${tag}" "${version}" latest; do
               got="$(crane digest "${IMAGE}:${ref}")"
               if [[ "${got}" != "${digest}" ]]; then
                   echo "::error::${ref} is ${got}, expected the built index ${digest}"
@@ -406,4 +486,4 @@ jobs:
               echo "::error::Registry digest ${pushed} differs from the built index ${digest}"
               exit 1
           fi
-          echo "Dry run kept the index digest ${digest} for ${tag}, ${release_tag} and latest"
+          echo "Dry run kept the index digest ${digest} for ${tag}, ${version} and latest"

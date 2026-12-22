@@ -158,16 +158,19 @@ no writable path.
 
 `.github/workflows/build.yml` runs the tests, builds the image, gates on
 Trivy (any fixable HIGH or CRITICAL finding fails the build) and publishes
-`ghcr.io/devsecninja/jwt-gate` with SBOM and provenance attestations. A push
-to `main` publishes only a 12-character commit tag, which is not a release.
+`ghcr.io/devsecninja/jwt-gate` with SBOM and provenance attestations. Pushes
+to `main` and pull requests only build and scan (pull requests also run a
+publish dry run), so every published image is a release.
 
 Releases are semver and come from
 [release-please](https://github.com/googleapis/release-please): every push
 to `main` updates a release PR from the Conventional Commits since the last
-release, and merging it creates the `vX.Y.Z` git tag, the GitHub Release and
-the [changelog](CHANGELOG.md) entry. That tag publishes the image tag
-`X.Y.Z`, which never moves, and moves `latest`. This repository does not
-soak; consumers pin by digest and soak new tags. Verify an image with:
+release. Merging it creates a draft GitHub Release with the
+[changelog](CHANGELOG.md) entry and pushes the `vX.Y.Z` tag. The tag run
+builds and scans again, publishes the image as `X.Y.Z` plus its commit tag,
+attests it, moves `latest` unless a newer release holds it, and only then
+publishes the draft release with the image digest. `X.Y.Z` never moves. This
+repository does not soak; consumers pin by digest and soak new tags. Verify an image with:
 
 ```sh
 gh attestation verify oci://ghcr.io/devsecninja/jwt-gate@sha256:<digest> --owner DevSecNinja
