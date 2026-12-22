@@ -1,5 +1,10 @@
 <!--
 Sync Impact Report
+Version change: 1.1.0 -> 1.2.0 (MINOR): principle II replaces the
+`YYYY.MM.DD` image release tags with semver releases cut by release-please.
+Templates checked: no edits needed. Follow-up TODOs: none.
+
+Previous report:
 Version change: 1.0.0 -> 1.1.0 (MINOR): principle I bounds how long cached
 keys are trusted when the issuer is unreachable (jwks_max_staleness) instead
 of denying at once; principle III allows upstream tokens from a file and
@@ -59,7 +64,10 @@ hides the exposure.
     them current; updates to the JWT and JWKS libraries merge by hand.
 - The build gates on Trivy (any fixable HIGH or CRITICAL finding fails the
     run), publishes an SBOM and build provenance, and attests every pushed
-    digest. Release tags (`YYYY.MM.DD`) never move.
+    digest. Releases are semver: release-please cuts `vX.Y.Z` from
+    Conventional Commits, the image gets the release tag `X.Y.Z`, which
+    never moves, and the GitHub Release is published only after the image
+    is attested.
 - New dependencies need a reason, a maintained upstream and a mainstream
     choice over a niche one.
 
@@ -148,4 +156,4 @@ principle, MINOR for adding one or materially expanding guidance, PATCH for
 clarifications. Runtime guidance for agents lives in
 `.github/copilot-instructions.md`.
 
-**Version**: 1.1.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21
+**Version**: 1.2.0 | **Ratified**: 2026-12-21 | **Last Amended**: 2026-12-21
