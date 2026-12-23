@@ -162,6 +162,12 @@ proxy that runs the ForwardAuth middleware:
 
 - Run it on its own network that only the proxy joins (for Docker, an
   `internal` network), and publish no port.
+- Keep one outbound path to the issuer. The gate fetches the issuer's
+  discovery document and JWKS at startup and on every refresh; without them
+  it stays unready and answers 503. A Docker `internal` network has no route
+  out, so either let the proxy carry the issuer's hostname on that network (a
+  network alias on the proxy, when the proxy also serves the issuer) or attach
+  a separate egress network or proxy restricted to the issuer's host.
 - Give the proxy a fixed address on that network and list only that address
   in `trusted_proxies`. The gate refuses every other peer with 403, but a
   caller on the proxy's address could still send forged forwarded headers.
