@@ -56,8 +56,11 @@ itself do not apply; T30 to T36 cover what remains.
 | T25 | Long-lived token (wide replay window)                   | `exp - iat` capped              | 401    |
 | T26 | Key set unreachable for long; removed key still trusted | Staleness limit, then not ready | 503    |
 
-Bearer tokens are replayable within their lifetime by design (RFC 6750). The bound is the 5-minute
-lifetime, the audience binding and TLS. A `jti` cache is not used (spec clarification).
+Bearer tokens are replayable within their lifetime by design (RFC 6750). The gate bounds that
+lifetime with `max_token_lifetime` (`exp - iat`; default 1 hour, between 1 minute and 24 hours;
+the reference config uses 10 minutes). The issuer sets the actual lifetime: the reference Pocket ID
+client issues 5-minute tokens. The audience binding and TLS complete the bound. A `jti` cache is
+not used (spec clarification).
 
 ## Transport and routing
 
@@ -89,15 +92,17 @@ lifetime, the audience binding and TLS. A `jti` cache is not used (spec clarific
 
 ## Availability and configuration
 
-| ID  | Threat                                                                      | Defence                                                           | Result        |
-| --- | --------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------- |
-| T41 | Requests before keys load                                                   | Not ready, deny                                                   | 503           |
-| T42 | Key set response redirected, huge, not JSON, empty or with duplicate kids   | No redirects, 1 MiB cap, parse errors, dedup, no usable key fails | load fails    |
-| T43 | Slow clients holding connections                                            | Header, read, write and idle timeouts, header cap                 | bounded       |
-| T44 | Unsafe config (HTTP issuer, unknown fields, trailing data, unset variables) | Strict validation at startup                                      | exit non-zero |
+| ID  | Threat                                                                        | Defence                                                           | Result        |
+| --- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------- |
+| T41 | Requests before keys load                                                     | Not ready, deny                                                   | 503           |
+| T42 | Key set response redirected, huge, not JSON, empty or with duplicate kids     | No redirects, 1 MiB cap, parse errors, dedup, no usable key fails | load fails    |
+| T43 | Slow clients holding connections                                              | Header, read, write and idle timeouts, header cap                 | bounded       |
+| T44 | Unsafe config (HTTP issuer, unknown fields, trailing data, unset variables)   | Strict validation at startup                                      | exit non-zero |
+| T49 | Route resource equal to the issuer, so a token audienced to the issuer passes | Resource must differ from the issuer                              | exit non-zero |
 
 ## Out of scope
 
 - Compromise of Pocket ID or its signing key, of Traefik, or of the host.
-- Token theft from the client device; revocation before expiry (bounded by the 5-minute lifetime).
+- Token theft from the client device; revocation before expiry (bounded by the token's lifetime: at
+  most `max_token_lifetime`, in practice the issuer's 5-minute access tokens).
 - Denial of service beyond connection timeouts and the unknown-`kid` rate limit.

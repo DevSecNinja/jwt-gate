@@ -78,6 +78,10 @@ lands.
       `X-Forwarded-Host` and `X-Forwarded-Proto`; mandatory `allowed_clients`; tests T46 to T48 in
       internal/gate (owner decision, 2026-12-22)
 
+- [x] T034 [US4] Reject a route whose resource is the issuer (T49); README deployment
+      isolation note; threat-model lifetime wording matches `max_token_lifetime` (owner decision
+      D115, 2026-12-22)
+
 ## Dependencies
 
 - Phase 2 blocks all stories. T009 blocks the rest of US1 and US2.

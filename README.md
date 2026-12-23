@@ -96,21 +96,21 @@ error; a bare `$VAR` is left as it is. The server refuses to start on any
 invalid value, and `jwt-gate check-config -config <file>` runs the same
 checks without starting it.
 
-| Field                               | Required | Meaning                                                                                                                                                             |
-| ----------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `issuer`                            | yes      | Exact `iss` value and discovery base, `https` only                                                                                                                  |
-| `jwks_url`                          | no       | JWKS URL instead of discovery                                                                                                                                       |
-| `algorithms`                        | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                     |
-| `leeway`                            | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                   |
-| `max_token_lifetime`                | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                  |
-| `jwks_max_staleness`                | no       | How long the last good keys stay in use when refreshes fail; default `1h`, between `15m` and `24h`                                                                  |
-| `trusted_proxies`                   | yes      | IP addresses or CIDR prefixes of the reverse proxy that calls `/verify`; `0.0.0.0/0` and `::/0` are refused                                                         |
-| `routes.<name>.resource`            | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash |
-| `routes.<name>.scope`               | yes      | One scope the token must carry                                                                                                                                      |
-| `routes.<name>.resource_name`       | no       | Name in the metadata                                                                                                                                                |
-| `routes.<name>.allowed_clients`     | yes      | `client_id` values allowed on the route; any other client of the issuer is refused                                                                                  |
-| `routes.<name>.upstream_token_file` | one of   | Absolute path of a file (a Docker secret) with the upstream token; one trailing newline is trimmed                                                                  |
-| `routes.<name>.upstream_token_env`  | one of   | Environment variable with the upstream token                                                                                                                        |
+| Field                               | Required | Meaning                                                                                                                                                                                        |
+| ----------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issuer`                            | yes      | Exact `iss` value and discovery base, `https` only                                                                                                                                             |
+| `jwks_url`                          | no       | JWKS URL instead of discovery                                                                                                                                                                  |
+| `algorithms`                        | no       | Allowed signing algorithms; default `["RS256"]`                                                                                                                                                |
+| `leeway`                            | no       | Clock skew for `exp`, `nbf` and `iat`; default `30s`, at most `5m`, `0s` for none                                                                                                              |
+| `max_token_lifetime`                | no       | Longest accepted `exp - iat`; default `1h`, between `1m` and `24h`                                                                                                                             |
+| `jwks_max_staleness`                | no       | How long the last good keys stay in use when refreshes fail; default `1h`, between `15m` and `24h`                                                                                             |
+| `trusted_proxies`                   | yes      | IP addresses or CIDR prefixes of the reverse proxy that calls `/verify`; `0.0.0.0/0` and `::/0` are refused                                                                                    |
+| `routes.<name>.resource`            | yes      | Resource URL: required in `aud`, and the `resource` in the metadata. Canonical form only: `https`, lowercase host, no port, clean unescaped path, no trailing slash. Never the `issuer` itself |
+| `routes.<name>.scope`               | yes      | One scope the token must carry                                                                                                                                                                 |
+| `routes.<name>.resource_name`       | no       | Name in the metadata                                                                                                                                                                           |
+| `routes.<name>.allowed_clients`     | yes      | `client_id` values allowed on the route; any other client of the issuer is refused                                                                                                             |
+| `routes.<name>.upstream_token_file` | one of   | Absolute path of a file (a Docker secret) with the upstream token; one trailing newline is trimmed                                                                                             |
+| `routes.<name>.upstream_token_env`  | one of   | Environment variable with the upstream token                                                                                                                                                   |
 
 Every route needs exactly one upstream token source: the gate never passes
 the client's token through. The token must have at least 32 visible ASCII
@@ -153,6 +153,23 @@ headers itself. Put the gate on a network that only Traefik joins, publish
 no port, and give Traefik a fixed address on that network to list in
 `trusted_proxies`. Do not list the network's whole subnet: its gateway is
 the Docker host.
+
+## Deployment Isolation
+
+The gate hands each route's upstream token to any caller that presents a
+valid token for that route, so it must be reachable only through the reverse
+proxy that runs the ForwardAuth middleware:
+
+- Run it on its own network that only the proxy joins (for Docker, an
+  `internal` network), and publish no port.
+- Give the proxy a fixed address on that network and list only that address
+  in `trusted_proxies`. The gate refuses every other peer with 403, but a
+  caller on the proxy's address could still send forged forwarded headers.
+- Keep `trustForwardHeader` off in Traefik, so it overwrites any
+  `X-Forwarded-*` header the client sends.
+
+`trusted_proxies` and the required forwarded headers are a second line of
+defence, not a replacement for the network isolation.
 
 ## Running
 
