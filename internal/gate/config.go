@@ -287,6 +287,10 @@ func (c *Config) validate(lookup func(string) (string, bool)) error {
 		}
 		if err := checkResource(r.Resource); err != nil {
 			errs = append(errs, fmt.Errorf("route %q: %w", name, err))
+		} else if strings.TrimSuffix(r.Resource, "/") == strings.TrimSuffix(c.Issuer, "/") {
+			// Issuers may put their own URL in aud; a route whose resource is
+			// the issuer would then accept tokens meant for the issuer itself.
+			errs = append(errs, fmt.Errorf("route %q: resource must not be the issuer", name))
 		} else if other, dup := seen[r.Resource]; dup {
 			errs = append(errs, fmt.Errorf("routes %q and %q share resource %s", other, name, r.Resource))
 		} else {

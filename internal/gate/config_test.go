@@ -93,6 +93,8 @@ func TestConfigThreats(t *testing.T) {
 		{"T44_duplicate_resource", `{"issuer": "https://id.example.test", "routes": {
 			"a": {"resource": "https://a.example.test/mcp", "scope": "x", "upstream_token_env": "UP"},
 			"b": {"resource": "https://a.example.test/mcp", "scope": "y", "upstream_token_env": "UP"}}}`, "share resource"},
+		{"T49_resource_is_the_issuer", cfgWith("", `"resource": "https://id.example.test", "scope": "x", "allowed_clients": ["app"], "upstream_token_env": "UP"`), "must not be the issuer"},
+		{"T49_resource_is_the_issuer_with_trailing_slash", `{"trusted_proxies": ["172.20.0.2"], "issuer": "https://id.example.test/", "routes": {"r": {"resource": "https://id.example.test", "scope": "x", "allowed_clients": ["app"], "upstream_token_env": "UP"}}}`, "must not be the issuer"},
 		{"T46_no_trusted_proxies", `{"issuer": "https://id.example.test", "routes": {"r": {"resource": "https://a.example.test/mcp", "scope": "x", "allowed_clients": ["app"], "upstream_token_env": "UP"}}}`, "trusted_proxies is required"},
 		{"T46_empty_trusted_proxies", cfgWith(`"trusted_proxies": []`, ""), "trusted_proxies is required"},
 		{"T46_trust_every_ipv4_address", cfgWith(`"trusted_proxies": ["0.0.0.0/0"]`, ""), "every address"},
@@ -170,6 +172,15 @@ func TestParseConfigCannotBeInjectedThroughVariables(t *testing.T) {
 	cfg, err := ParseConfig([]byte(raw), lookupFrom(env))
 	if err == nil {
 		t.Fatalf("issuer with an injected value accepted: %q, jwks_url %q", cfg.Issuer, cfg.JWKSURL)
+	}
+}
+
+// TestParseConfigAllowsResourceOnIssuerHost covers T49's boundary: only the
+// issuer URL itself is refused, not another path on the issuer's host.
+func TestParseConfigAllowsResourceOnIssuerHost(t *testing.T) {
+	raw := cfgWith("", `"resource": "https://id.example.test/mcp", "scope": "x", "allowed_clients": ["app"], "upstream_token_env": "UP"`)
+	if _, err := ParseConfig([]byte(raw), lookupFrom(goodEnv)); err != nil {
+		t.Fatal(err)
 	}
 }
 

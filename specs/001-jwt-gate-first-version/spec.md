@@ -292,5 +292,5 @@ Configuration, logging and hardening
   `X-Forwarded-*` headers (`trustForwardHeader: false`). The gate does not rely on the network
   alone: it answers only Traefik's address (`trusted_proxies`) and requires the forwarded headers. A separate Traefik router sends each
   metadata path to the gate without forwardAuth.
-- Token introspection and revocation are out of scope; the 5-minute lifetime bounds revocation
-  delay. Rate limiting and a metrics endpoint are out of scope for this version.
+- Token introspection and revocation are out of scope; the token lifetime bounds revocation
+  delay (at most `max_token_lifetime`; Pocket ID issues 5-minute access tokens). Rate limiting and a metrics endpoint are out of scope for this version.

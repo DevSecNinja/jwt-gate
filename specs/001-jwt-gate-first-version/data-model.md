@@ -21,14 +21,14 @@ Durations are Go duration strings (`"30s"`, `"10m"`).
 
 ## Route
 
-| Field                 | Type           | Required | Rules                                                                             |
-| --------------------- | -------------- | -------- | --------------------------------------------------------------------------------- |
-| `resource`            | string         | yes      | `https`, lowercase host, no port, clean unescaped path, no trailing slash; unique |
-| `scope`               | string         | yes      | one RFC 6749 scope token                                                          |
-| `resource_name`       | string         | no       | shown in the metadata                                                             |
-| `allowed_clients`     | list of string | yes      | `client_id` must be on it; not empty, entries non-empty and unique                |
-| `upstream_token_file` | string         | one of   | absolute path, read at startup, at most 64 KiB, one trailing newline trimmed      |
-| `upstream_token_env`  | string         | one of   | environment variable name                                                         |
+| Field                 | Type           | Required | Rules                                                                                             |
+| --------------------- | -------------- | -------- | ------------------------------------------------------------------------------------------------- |
+| `resource`            | string         | yes      | `https`, lowercase host, no port, clean unescaped path, no trailing slash; unique; not the issuer |
+| `scope`               | string         | yes      | one RFC 6749 scope token                                                                          |
+| `resource_name`       | string         | no       | shown in the metadata                                                                             |
+| `allowed_clients`     | list of string | yes      | `client_id` must be on it; not empty, entries non-empty and unique                                |
+| `upstream_token_file` | string         | one of   | absolute path, read at startup, at most 64 KiB, one trailing newline trimmed                      |
+| `upstream_token_env`  | string         | one of   | environment variable name                                                                         |
 
 Exactly one of `upstream_token_file` and `upstream_token_env`. The token must have at least 32
 characters and no whitespace or control characters. It is held in memory and never logged.
