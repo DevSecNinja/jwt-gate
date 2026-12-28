@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/DevSecNinja/jwt-gate/compare/v0.1.0...v0.1.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **gate:** refuse the issuer as a route resource and document deployment isolation ([#22](https://github.com/DevSecNinja/jwt-gate/issues/22)) ([fe32d47](https://github.com/DevSecNinja/jwt-gate/commit/fe32d47aede4d6aa18c19a5cd05ce680dfb13e6f))
+
 ## 0.1.0 (2026-12-22)
 
 
