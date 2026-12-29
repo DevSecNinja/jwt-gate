@@ -78,6 +78,36 @@ sequenceDiagram
   forwarded method, host, URI and client IP, and for verified tokens `sub`,
   `client_id` and `jti`. Tokens are never logged.
 
+## How I Use It
+
+I built jwt-gate for my home lab, which runs as Docker Compose stacks from
+[DevSecNinja/truenas-apps](https://github.com/DevSecNinja/truenas-apps). The
+wiring there is still being reviewed, so this describes the setup I'm rolling
+out.
+
+- **What it guards:** MCP servers that I want AI clients to reach. The first
+  are the read-only VictoriaMetrics and VictoriaLogs MCP servers, at
+  `https://victoria-metrics.${DOMAINNAME}/mcp` and
+  `https://victoria-logs.${DOMAINNAME}/mcp`. They are reachable from my LAN
+  and VPN only.
+- **Issuer:** [Pocket ID](https://pocket-id.org) with its APIs feature. Each
+  MCP server is its own API, with the resource URL as the audience and one
+  read permission (`read:metrics`, `read:logs`) as the scope. A token for one
+  server is useless on the other. Access tokens last 5 minutes, and each
+  consuming app gets its own Pocket ID client.
+- **Traefik:** every MCP router has a ForwardAuth middleware that calls
+  `/verify/<route>` on jwt-gate. On success the gate returns the MCP server's
+  own static token in `Authorization`, so my Pocket ID token never reaches
+  the server, and the server keeps its simple bearer check.
+- **Discovery:** a separate Traefik router sends each host's
+  `/.well-known/oauth-protected-resource/mcp` to jwt-gate. MCP clients such as
+  the GitHub Copilot app and VS Code follow the 401's `resource_metadata` to
+  that document, find Pocket ID, and run the sign-in themselves.
+- **Image:** I pin the image by semver release tag plus digest. Renovate only
+  proposes a new release after it has been public for 14 days, measured by
+  [DevSecNinja/image-release-ledger](https://github.com/DevSecNinja/image-release-ledger),
+  and I merge each update by hand.
+
 ## Endpoints
 
 | Path                                               | Purpose                                                                                                                                                                                                     |
